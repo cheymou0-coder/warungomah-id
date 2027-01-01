@@ -39,12 +39,7 @@ import {
   X,
 } from "lucide-react";
 import AdminPage from "./AdminPage";
-import {
-  isSupabaseConfigured,
-  supabase,
-  type MenuRow,
-  type ServerOrder,
-} from "./lib/supabase";
+import { supabase, type MenuRow, type ServerOrder } from "./lib/supabase";
 
 gsap.registerPlugin(ScrollTrigger);
 
