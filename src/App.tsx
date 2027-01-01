@@ -13,6 +13,7 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowRight,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -37,8 +38,63 @@ import {
   Wallet,
   X,
 } from "lucide-react";
+import AdminPage from "./AdminPage";
+import {
+  isSupabaseConfigured,
+  supabase,
+  type MenuRow,
+  type ServerOrder,
+} from "./lib/supabase";
 
 gsap.registerPlugin(ScrollTrigger);
+
+// =====================================================================
+// KONFIGURASI UTAMA — GANTI DI SINI (SEMUA DATA ADA DI SATU TEMPAT)
+// Jangan menaruh PIN, OTP, atau password di file ini.
+// =====================================================================
+const SHOP_CONFIG = {
+  // GANTI DI SINI: Nomor WhatsApp admin (format 628xxx tanpa + atau spasi)
+  whatsappAdminNumber: "6282123061327",
+  // GANTI DI SINI: Tampilan nomor WhatsApp admin di website
+  whatsappAdminDisplay: "0821-2306-1327",
+  totalMeja: 20,
+
+  payment: {
+    // GANTI DI SINI: Lokasi file gambar QRIS asli (simpan gambarnya di folder public/)
+    qrisImage: "/qris.png",
+    // GANTI DI SINI: Nama merchant yang tampil di atas gambar QRIS
+    qrisMerchantName: "WARUNGOMAH.ID",
+
+    dana: {
+      // GANTI DI SINI: Nomor DANA tujuan (contoh: "082123061327")
+      number: "ISI_NO_DANA",
+      // GANTI DI SINI: Nama penerima akun DANA
+      holderName: "WARUNGOMAH.ID",
+    },
+
+    seabank: {
+      // GANTI DI SINI: Nomor rekening SeaBank tujuan (contoh: "901234567890")
+      accountNumber: "ISI_NO_REKENING_SEABANK",
+      // GANTI DI SINI: Nama penerima rekening SeaBank
+      holderName: "WARUNGOMAH.ID",
+    },
+  },
+
+  operatingHours: {
+    // GANTI DI SINI: Jam & menit buka (format 24 jam, contoh 7 & 0 = jam 07.00)
+    openHour: 7,
+    openMinute: 0,
+    // GANTI DI SINI: Jam & menit tutup (format 24 jam, contoh 22 & 0 = jam 22.00)
+    closeHour: 22,
+    closeMinute: 0,
+    // GANTI DI SINI: Zona waktu ("Asia/Jakarta" = WIB, "Asia/Makassar" = WITA, "Asia/Jayapura" = WIT)
+    timeZone: "Asia/Jakarta",
+  },
+
+  // GANTI DI SINI: Durasi batas waktu pembayaran dalam menit
+  paymentTimerMinutes: 15,
+};
+// =====================================================================
 
 type Lang = "id" | "en";
 type MenuCategory = "Heavy Meals" | "Coffee" | "Non Coffee" | "Mie" | "Snack";
@@ -56,6 +112,8 @@ interface MenuItem {
   name: string;
   price: string;
   category: MenuCategory;
+  /** true = tersedia & bisa dipesan, false = habis (abu-abu, label "Habis", tombol nonaktif) */
+  available: boolean;
   badge?: string;
   description: LocalizedText;
   temperature: "Iced" | "Hot" | "Hot / Iced" | "Serve";
@@ -67,6 +125,7 @@ interface PriceOption {
   label: LocalizedText;
 }
 
+/** Data yang disimpan di cart/localStorage HANYA id menu, jumlah, dan varian (tanpa harga). */
 interface StoredCartEntry {
   itemId: string;
   variant: VariantKey;
@@ -81,6 +140,19 @@ interface CartItem {
   variant: VariantKey;
   unitPrice: number;
   qty: number;
+}
+
+interface VerifiedOrder {
+  items: CartItem[];
+  subtotal: number;
+  uniqueCode: number;
+  grandTotal: number;
+}
+
+interface ShopOpenStatus {
+  isOpen: boolean;
+  openLabel: string;
+  closeLabel: string;
 }
 
 interface HighlightPillar {
@@ -118,34 +190,60 @@ const EASE_SLOW_RIPPLE = [0.25, 0.85, 0.25, 1] as const;
 const COLOR_TRANSITION_SEC = 1;
 const MENU_SLIDE_DURATION_SEC = 0.35;
 const MENU_SLIDE_COOLDOWN_MS = 400;
-const CART_STORAGE_KEY = "warungomah_cart_v2";
-const LEGACY_CART_STORAGE_KEY = "warungomah_cart_v1";
+const CART_STORAGE_KEY = "warungomah_cart_v3";
+const LEGACY_CART_STORAGE_KEYS = ["warungomah_cart_v1", "warungomah_cart_v2"];
 const MAX_QTY_PER_ITEM = 50;
-const WA_RESEND_COOLDOWN_SEC = 15;
+const WA_RESEND_COOLDOWN_SEC = 10;
 
-// =======================================================
-// KONFIGURASI PEMBAYARAN — ISI DENGAN DATA ASLI ANDA
-// 1. Simpan gambar QRIS asli ke folder public/qris.png
-// 2. Ganti nomor DANA, nomor rekening SeaBank & atas nama
-// (Jangan pernah menaruh PIN, OTP, atau password di sini)
-// =======================================================
-const PAYMENT_CONFIG = {
-  qrisImageCandidates: ["/qris.png", "/qris.jpg", "/qris.jpeg", "/qris.webp"],
-  qrisMerchantName: "WARUNGOMAH.ID",
-  dana: {
-    number: "ISI_NO_DANA", // Contoh: "082123061327"
-    holderName: "WARUNGOMAH.ID",
-  },
-  seabank: {
-    accountNumber: "ISI_NO_REKENING_SEABANK", // Contoh: "901234567890"
-    holderName: "WARUNGOMAH.ID",
-  },
-} as const;
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+const formatClockLabel = (hour: number, minute: number) =>
+  `${pad2(((Math.floor(hour) % 24) + 24) % 24)}.${pad2(Math.min(59, Math.max(0, Math.floor(minute))))}`;
+
+const OPEN_TIME_LABEL = formatClockLabel(
+  SHOP_CONFIG.operatingHours.openHour,
+  SHOP_CONFIG.operatingHours.openMinute,
+);
+const CLOSE_TIME_LABEL = formatClockLabel(
+  SHOP_CONFIG.operatingHours.closeHour,
+  SHOP_CONFIG.operatingHours.closeMinute,
+);
+
+const CLEAN_ADMIN_WA = SHOP_CONFIG.whatsappAdminNumber.replace(/\D/g, "");
+
+const buildQrisImageCandidates = (primaryPath: string): string[] => {
+  const clean = primaryPath.trim();
+  const baseMatch = clean.match(/^(.*)\.(png|jpe?g|webp)$/i);
+  const candidates = [clean];
+  if (baseMatch) {
+    const stem = baseMatch[1];
+    candidates.push(
+      `${stem}.png`,
+      `${stem}.jpg`,
+      `${stem}.jpeg`,
+      `${stem}.webp`,
+    );
+  }
+  return Array.from(new Set(candidates.filter(Boolean)));
+};
+
+const QRIS_IMAGE_CANDIDATES = buildQrisImageCandidates(
+  SHOP_CONFIG.payment.qrisImage,
+);
 
 const isConfiguredValue = (val: string) =>
   val.trim().length > 0 && !val.startsWith("ISI_");
 
-const formatRupiah = (amount: number) => `Rp ${amount.toLocaleString("id-ID")}`;
+/** Format harga Rupiah tanpa spasi setelah Rp, contoh: Rp47.123 */
+const formatRupiah = (amount: number) =>
+  `Rp${Math.round(amount).toLocaleString("id-ID")}`;
+
+const formatTimer = (totalSeconds: number) => {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${pad2(mins)}:${pad2(secs)}`;
+};
 
 const sanitizeText = (value: string, maxLen: number) =>
   value
@@ -167,21 +265,145 @@ const normalizeIndoWhatsApp = (raw: string): string | null => {
     return null;
   }
 
-  // Panjang umum nomor seluler Indonesia (format 628...)
-  if (normalized.length < 11 || normalized.length > 15) return null;
+  if (normalized.length < 10 || normalized.length > 15) return null;
 
-  // Tolak pola angka dummy yang jelas (mis. 081111111111 / 081234567890)
+  // Tolak pola angka semua sama seperti 081111111111 / 080000000000
   const subscriber = normalized.slice(3);
   if (/^(\d)\1{6,}$/.test(subscriber)) return null;
-  if (
-    subscriber.startsWith("12345678") ||
-    subscriber.startsWith("87654321") ||
-    subscriber.startsWith("00000000")
-  ) {
-    return null;
-  }
 
   return normalized;
+};
+
+const formatWaLocalDisplay = (normalized62: string) =>
+  normalized62.startsWith("62") ? `0${normalized62.slice(2)}` : normalized62;
+
+const copyTextToClipboard = async (text: string): Promise<boolean> => {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Lanjut ke fallback execCommand di bawah
+  }
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.left = "-9999px";
+    textarea.style.top = "0";
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+};
+
+const validateTableNumber = (raw: string, maxTables: number): number | null => {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed) || trimmed.length > 6) return null;
+  const num = Number(trimmed);
+  return Number.isInteger(num) && num >= 1 && num <= maxTables ? num : null;
+};
+
+const mapRowToMenuItem = (row: MenuRow): MenuItem => ({
+  id: row.id,
+  name: row.name,
+  price: row.price_raw,
+  category: row.category,
+  available: row.available,
+  badge: row.badge ?? undefined,
+  temperature: row.temperature,
+  description: { id: row.description_id, en: row.description_en },
+});
+
+const getShopOpenStatus = (now: Date): ShopOpenStatus => {
+  const { openHour, openMinute, closeHour, closeMinute, timeZone } =
+    SHOP_CONFIG.operatingHours;
+  const openMins =
+    (((Math.floor(openHour) % 24) + 24) % 24) * 60 +
+    Math.min(59, Math.max(0, Math.floor(openMinute)));
+  const closeMins =
+    (((Math.floor(closeHour) % 24) + 24) % 24) * 60 +
+    Math.min(59, Math.max(0, Math.floor(closeMinute)));
+
+  let currentHour = now.getHours();
+  let currentMinute = now.getMinutes();
+
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(now);
+    const hPart = parts.find((p) => p.type === "hour")?.value;
+    const mPart = parts.find((p) => p.type === "minute")?.value;
+    if (hPart !== undefined && mPart !== undefined) {
+      currentHour = Number(hPart) % 24;
+      currentMinute = Number(mPart);
+    }
+  } catch {
+    // Fallback ke waktu lokal perangkat jika timeZone tidak didukung
+  }
+
+  const nowMins = currentHour * 60 + currentMinute;
+  let isOpen = false;
+  if (openMins === closeMins) {
+    isOpen = true;
+  } else if (openMins < closeMins) {
+    isOpen = nowMins >= openMins && nowMins < closeMins;
+  } else {
+    // Mendukung jam operasional melewati tengah malam (misal 18.00 – 02.00)
+    isOpen = nowMins >= openMins || nowMins < closeMins;
+  }
+
+  return {
+    isOpen,
+    openLabel: OPEN_TIME_LABEL,
+    closeLabel: CLOSE_TIME_LABEL,
+  };
+};
+
+const getCurrentDateCompact = (timeZone: string): string => {
+  const now = new Date();
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).formatToParts(now);
+    const y = parts.find((p) => p.type === "year")?.value;
+    const m = parts.find((p) => p.type === "month")?.value;
+    const d = parts.find((p) => p.type === "day")?.value;
+    if (y && m && d) return `${y}${m}${d}`;
+  } catch {
+    // Fallback waktu lokal
+  }
+  return `${now.getFullYear()}${pad2(now.getMonth() + 1)}${pad2(now.getDate())}`;
+};
+
+/** Membuat Order ID format ORD-YYYYMMDD-XXX dan kode unik 3 digit (001–999). */
+const generateOrderIdentity = (): { orderCode: string; uniqueCode: number } => {
+  const ymd = getCurrentDateCompact(SHOP_CONFIG.operatingHours.timeZone);
+  const randomArr = new Uint32Array(1);
+  if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
+    window.crypto.getRandomValues(randomArr);
+  } else {
+    randomArr[0] = Math.floor(Math.random() * 999);
+  }
+  const uniqueCode = (randomArr[0] % 999) + 1; // 1 s.d. 999
+  const suffix = String(uniqueCode).padStart(3, "0");
+  return {
+    orderCode: `ORD-${ymd}-${suffix}`,
+    uniqueCode,
+  };
 };
 
 const parsePriceOptions = (item: MenuItem): PriceOption[] => {
@@ -234,21 +456,6 @@ const paymentMethodLabel = (method: PaymentMethod) => {
   if (method === "qris") return "QRIS";
   if (method === "dana") return "DANA";
   return "SeaBank";
-};
-
-const generateOrderCode = () => {
-  const now = new Date();
-  const yy = String(now.getFullYear()).slice(-2);
-  const mm = String(now.getMonth() + 1).padStart(2, "0");
-  const dd = String(now.getDate()).padStart(2, "0");
-  const randomArr = new Uint32Array(1);
-  if (typeof window !== "undefined" && window.crypto?.getRandomValues) {
-    window.crypto.getRandomValues(randomArr);
-  } else {
-    randomArr[0] = Math.floor(Math.random() * 10000);
-  }
-  const suffix = String(1000 + (randomArr[0] % 9000));
-  return `WO-${yy}${mm}${dd}-${suffix}`;
 };
 
 const pexels = (id: string, w = 900) =>
@@ -466,17 +673,17 @@ const MENU_IMAGE_CANDIDATES: Record<string, string[]> = {
 const getMenuSources = (item: MenuItem): string[] =>
   MENU_IMAGE_CANDIDATES[item.id] ?? localMenuPaths(item.id);
 
-// Data resmi WARUNGOMAH.ID dari Google Maps, Instagram & TikTok
+// Data resmi WARUNGOMAH.ID (nomor WA diambil otomatis dari SHOP_CONFIG di atas)
 const WARUNGOMAH_INFO = {
   brandName: "WARUNGOMAH.ID",
   legalName: "WARUNGOMAH.ID",
   cityLabel: "Singaparna, Tasikmalaya",
-  phoneDisplay: "0821-2306-1327",
-  whatsappNumber: "6282123061327",
-  whatsappUrl: "https://wa.me/6282123061327",
+  phoneDisplay: SHOP_CONFIG.whatsappAdminDisplay,
+  whatsappNumber: CLEAN_ADMIN_WA,
+  whatsappUrl: `https://wa.me/${CLEAN_ADMIN_WA}`,
   rating: { id: "5,0", en: "5.0" },
   reviewCount: 4,
-  priceRangeShort: { id: "Rp 10–27K / menu", en: "IDR 10–27K / item" },
+  priceRangeShort: { id: "Rp10–27K / menu", en: "IDR 10–27K / item" },
   googleMapsUrl: "https://maps.app.goo.gl/taZFpzWETVQCWsvb9",
   grabFoodUrl: "https://r.grab.com/g/2-1-6-C7CJN4LZSCBVT6",
   socials: {
@@ -495,12 +702,12 @@ const BRANCHES: BranchLocation[] = [
       "PERUM MARGAMULYA INDAH, BLOK A27, Cikunir, Kec. Singaparna, Kabupaten Tasikmalaya, Jawa Barat 46418",
     plusCode: "M47X+9G Cikunir, Kabupaten Tasikmalaya, Jawa Barat",
     services: {
-      id: "Makan di tempat · Bawa pulang",
-      en: "Dine-in · Takeaway",
+      id: "Makan di tempat · Ambil sendiri",
+      en: "Dine-in · Self Pickup",
     },
     hours: {
-      id: ["Senin – Minggu: 07.00 – 22.00"],
-      en: ["Monday – Sunday: 07:00 – 22:00"],
+      id: [`Senin – Minggu: ${OPEN_TIME_LABEL} – ${CLOSE_TIME_LABEL}`],
+      en: [`Monday – Sunday: ${OPEN_TIME_LABEL} – ${CLOSE_TIME_LABEL}`],
     },
     mapsUrl: WARUNGOMAH_INFO.googleMapsUrl,
     mapsEmbedUrl:
@@ -615,16 +822,24 @@ const HIGHLIGHT_PILLARS: HighlightPillar[] = [
       en: "Dine-in & Takeaway",
     },
     morningAtmosphere: {
-      id: "Buka mulai pukul 07.00 — mampir langsung untuk sarapan dan ngopi pagi, atau bungkus sebelum beraktivitas.",
-      en: "Open from 07:00 — drop by for breakfast and morning coffee, or grab takeaway on the go.",
+      id: `Buka mulai pukul ${OPEN_TIME_LABEL} — mampir langsung untuk sarapan dan ngopi pagi, atau bungkus sebelum beraktivitas.`,
+      en: `Open from ${OPEN_TIME_LABEL} — drop by for breakfast and morning coffee, or grab takeaway on the go.`,
     },
     eveningAtmosphere: {
-      id: "Tempat singgah santai untuk makan dan ngobrol ringan bersama teman atau keluarga sampai pukul 22.00.",
-      en: "A laid-back spot for dinner and casual chats with friends or family until 22:00.",
+      id: `Tempat singgah santai untuk makan dan ngobrol ringan bersama teman atau keluarga sampai pukul ${CLOSE_TIME_LABEL}.`,
+      en: `A laid-back spot for dinner and casual chats with friends or family until ${CLOSE_TIME_LABEL}.`,
     },
     amenities: {
-      id: ["07.00 – 22.00", "Harga 10–27K", "GrabFood"],
-      en: ["07:00 – 22:00", "IDR 10–27K", "GrabFood"],
+      id: [
+        `${OPEN_TIME_LABEL} – ${CLOSE_TIME_LABEL}`,
+        "Harga 10–27K",
+        "GrabFood",
+      ],
+      en: [
+        `${OPEN_TIME_LABEL} – ${CLOSE_TIME_LABEL}`,
+        "IDR 10–27K",
+        "GrabFood",
+      ],
     },
     morningSources: [
       ...localSuasanaPaths("suasana-pagi"),
@@ -641,8 +856,13 @@ const HIGHLIGHT_PILLARS: HighlightPillar[] = [
   },
 ];
 
-// Daftar menu lengkap WARUNGOMAH.ID (harga dalam ribuan Rupiah; format "X/Y" = Panas / Dingin)
-// 18 item diberi cap "Best Seller" sesuai daftar pemilik.
+// =====================================================================
+// DAFTAR MENU WARUNGOMAH.ID (harga dalam ribuan Rupiah; "X/Y" = Panas / Dingin)
+// Cara mudah menandai menu HABIS untuk admin:
+//   available: true   -> Menu TERSEDIA & bisa dipesan
+//   available: false  -> Menu HABIS (abu-abu, label "Habis", tombol tambah mati)
+// Cukup ubah nilai true / false pada menu yang diinginkan.
+// =====================================================================
 const MENU_ITEMS: MenuItem[] = [
   // HEAVY MEALS (15)
   {
@@ -650,6 +870,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Nasi Goreng Kampoeng",
     price: "16",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Nasi goreng bumbu kampoeng gurih disajikan hangat.",
@@ -661,6 +882,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Nasi Goreng Komplit",
     price: "17",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Nasi goreng porsi komplit dengan isian lengkap yang mengenyangkan.",
@@ -672,6 +894,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Nasi Goreng Rempah + Bakso",
     price: "12",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Serve",
     description: {
@@ -684,6 +907,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Nasi Goreng Rempah + Ayam",
     price: "12",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Serve",
     description: {
@@ -696,6 +920,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Nasi Goreng Rempah + Sosis",
     price: "10",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Serve",
     description: {
@@ -708,6 +933,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Ayam Cabe Ijo + Nasi",
     price: "15",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Ayam gurih dengan sambal cabe ijo segar lengkap bersama nasi hangat.",
@@ -719,6 +945,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Ayam Sambal Matah + Nasi",
     price: "17",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Ayam dengan sambal matah pedas segar disajikan bersama nasi hangat.",
@@ -730,6 +957,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Ayam Geprek + Nasi",
     price: "13",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Serve",
     description: {
@@ -742,6 +970,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Ayam Saus Korean + Nasi",
     price: "13",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Serve",
     description: {
@@ -754,6 +983,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Ayam Asam Manis + Nasi",
     price: "17",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Serve",
     description: {
@@ -766,6 +996,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Ayam Black Paper + Nasi",
     price: "17",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Ayam saus lada hitam gurih hangat lengkap dengan nasi putih.",
@@ -777,6 +1008,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Ayam Bakar + Nasi",
     price: "18",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Serve",
     description: {
@@ -789,6 +1021,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Ayam Kalasan + Nasi",
     price: "16",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Serve",
     description: {
@@ -801,6 +1034,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Sop Daging Sapi + Nasi",
     price: "27",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Sop daging sapi kuah gurih hangat disajikan lengkap bersama nasi.",
@@ -812,6 +1046,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Soto Medan + Nasi",
     price: "18",
     category: "Heavy Meals",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Soto Medan kuah rempah santan gurih lengkap bersama nasi hangat.",
@@ -825,6 +1060,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Espresso",
     price: "12",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     temperature: "Hot",
     description: {
       id: "Ekstrak kopi murni berkarakter pekat dan aromatik.",
@@ -836,6 +1072,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Americano",
     price: "13/15",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     temperature: "Hot / Iced",
     description: {
       id: "Espresso dengan air panas atau dingin yang ringan dan bersih.",
@@ -847,6 +1084,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Cappuccino",
     price: "15/17",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     temperature: "Hot / Iced",
     description: {
       id: "Perpaduan seimbang espresso, susu hangat, dan foam lembut.",
@@ -858,6 +1096,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Vietnam Drip",
     price: "16",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Hot / Iced",
     description: {
@@ -870,6 +1109,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Sanger Classic",
     price: "13/16",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Hot / Iced",
     description: {
@@ -882,6 +1122,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Kopi Pandan",
     price: "16/18",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Hot / Iced",
     description: {
@@ -894,6 +1135,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Kopi Gula Aren",
     price: "15/17",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Hot / Iced",
     description: {
@@ -906,6 +1148,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Kopi Hazelnut",
     price: "16/18",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Hot / Iced",
     description: {
@@ -918,6 +1161,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Kopi Caramel",
     price: "16/18",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Hot / Iced",
     description: {
@@ -930,6 +1174,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Kopi Susu",
     price: "16/18",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Hot / Iced",
     description: {
@@ -942,6 +1187,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Kopi Taro",
     price: "16/18",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     temperature: "Hot / Iced",
     description: {
       id: "Kombinasi kopi susu dengan rasa taro manis lembut.",
@@ -953,6 +1199,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Kopi Matcha",
     price: "16/18",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     temperature: "Hot / Iced",
     description: {
       id: "Lapisan kopi susu berpadu matcha creamy yang menyegarkan.",
@@ -964,6 +1211,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Kopi Redvelvet",
     price: "16/18",
     category: "Coffee",
+    available: true, // ubah ke false jika menu habis
     temperature: "Hot / Iced",
     description: {
       id: "Perpaduan unik kopi susu dan red velvet creamy.",
@@ -977,6 +1225,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Green Tea",
     price: "14/16",
     category: "Non Coffee",
+    available: true, // ubah ke false jika menu habis
     temperature: "Hot / Iced",
     description: {
       id: "Minuman teh hijau creamy yang ringan dan menenangkan.",
@@ -988,6 +1237,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Thai Tea",
     price: "14/16",
     category: "Non Coffee",
+    available: true, // ubah ke false jika menu habis
     temperature: "Hot / Iced",
     description: {
       id: "Teh Thailand aromatik berpadu susu manis creamy klasik.",
@@ -999,6 +1249,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Taro Latte",
     price: "13/15",
     category: "Non Coffee",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Hot / Iced",
     description: {
@@ -1011,6 +1262,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Cokelat Latte",
     price: "13/15",
     category: "Non Coffee",
+    available: true, // ubah ke false jika menu habis
     temperature: "Hot / Iced",
     description: {
       id: "Cokelat kental lembut berpadu susu hangat atau dingin.",
@@ -1022,6 +1274,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Matcha Latte",
     price: "13/15",
     category: "Non Coffee",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Hot / Iced",
     description: {
@@ -1034,6 +1287,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Redvelvet Latte",
     price: "13/15",
     category: "Non Coffee",
+    available: true, // ubah ke false jika menu habis
     badge: "Best Seller",
     temperature: "Hot / Iced",
     description: {
@@ -1046,6 +1300,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Lemon Tea",
     price: "13/16",
     category: "Non Coffee",
+    available: true, // ubah ke false jika menu habis
     temperature: "Hot / Iced",
     description: {
       id: "Teh segar berpadu perasan lemon asam manis menyegarkan.",
@@ -1057,6 +1312,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Tea Lychee",
     price: "15/17",
     category: "Non Coffee",
+    available: true, // ubah ke false jika menu habis
     temperature: "Hot / Iced",
     description: {
       id: "Teh manis wangi dengan kesegaran rasa buah leci.",
@@ -1070,6 +1326,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Mie Goreng",
     price: "12",
     category: "Mie",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Mie goreng hangat bumbu gurih klasik untuk teman nongkrong.",
@@ -1081,6 +1338,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Mie Kuah",
     price: "12",
     category: "Mie",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Mie kuah hangat berbumbu gurih nyaman dinikmati kapan saja.",
@@ -1092,6 +1350,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Mie Banglades",
     price: "16",
     category: "Mie",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Mie rempah gurih khas nyemek pedas aromatik.",
@@ -1105,6 +1364,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Kentang Goreng",
     price: "13",
     category: "Snack",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Kentang goreng renyah gurih cocok untuk camilan santai.",
@@ -1116,6 +1376,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Jamur Enoki",
     price: "18",
     category: "Snack",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Jamur enoki goreng renyah gurih untuk berbagi bersama teman.",
@@ -1127,6 +1388,7 @@ const MENU_ITEMS: MenuItem[] = [
     name: "Pisang Cokelat Keju",
     price: "15",
     category: "Snack",
+    available: true, // ubah ke false jika menu habis
     temperature: "Serve",
     description: {
       id: "Pisang goreng hangat dengan topping cokelat manis dan parutan keju.",
@@ -1137,12 +1399,21 @@ const MENU_ITEMS: MenuItem[] = [
 
 const MENU_BY_ID = new Map(MENU_ITEMS.map((item) => [item.id, item]));
 
-const hydrateCart = (raw: StoredCartEntry[]): CartItem[] => {
-  const result: CartItem[] = [];
+/**
+ * Menghitung ulang seluruh item & total pembayaran murni dari MENU_ITEMS asli
+ * (tidak pernah membaca harga dari HTML/DOM maupun localStorage).
+ */
+const calculateVerifiedOrder = (
+  raw: StoredCartEntry[],
+  uniqueCode = 0,
+): VerifiedOrder => {
+  const items: CartItem[] = [];
+  let subtotal = 0;
+
   for (const entry of raw) {
     if (!entry || typeof entry.itemId !== "string") continue;
     const item = MENU_BY_ID.get(entry.itemId);
-    if (!item) continue;
+    if (!item || !item.available) continue;
     const option = parsePriceOptions(item).find(
       (opt) => opt.variant === entry.variant,
     );
@@ -1152,7 +1423,8 @@ const hydrateCart = (raw: StoredCartEntry[]): CartItem[] => {
       Math.max(1, Math.floor(Number(entry.qty) || 0)),
     );
     if (safeQty <= 0) continue;
-    result.push({
+
+    items.push({
       key: `${item.id}__${option.variant}`,
       itemId: item.id,
       name: item.name,
@@ -1161,8 +1433,20 @@ const hydrateCart = (raw: StoredCartEntry[]): CartItem[] => {
       unitPrice: option.amount,
       qty: safeQty,
     });
+    subtotal += option.amount * safeQty;
   }
-  return result;
+
+  const safeUniqueCode =
+    Number.isInteger(uniqueCode) && uniqueCode >= 1 && uniqueCode <= 999
+      ? uniqueCode
+      : 0;
+
+  return {
+    items,
+    subtotal,
+    uniqueCode: safeUniqueCode,
+    grandTotal: subtotal + safeUniqueCode,
+  };
 };
 
 const loadStoredCart = (): StoredCartEntry[] => {
@@ -1205,15 +1489,19 @@ const UI_COPY = {
     hero: {
       titleLine1: "WARUNGOMAH.ID",
       hoursLabel: "Layanan",
-      hoursValue: "Makan di tempat · Bawa pulang",
+      hoursValue: "Makan di tempat · Ambil sendiri",
       waLabel: "WhatsApp",
       desc: "Ruang santai bernuansa hijau segar di Singaparna untuk menikmati kopi, non-kopi, makanan berat, mie hingga camilan bersama teman.",
       ctaMenu: "LIHAT & PESAN",
       sideLeftLabel: "TARO LATTE",
       sideRightLabel: "RED VELVET LATTE",
     },
+    status: {
+      openUntil: "Buka sampai jam {time}",
+      closedUntil: "Kami sedang tutup, buka lagi jam {time}",
+    },
     highlights: {
-      title: "Segar di cangkir, nyaman untuk WFC & santai.",
+      title: "Makan kenyang, ngopi santai setiap hari.",
       dayBtn: "Pagi / Siang",
       nightBtn: "Malam / Relax",
     },
@@ -1226,53 +1514,63 @@ const UI_COPY = {
       itemsUnit: "item",
       photoSoon: "Foto segera hadir",
       addBtn: "Tambah",
+      soldOut: "Habis",
       bestSeller: "Best Seller",
       priceNote: "Harga dalam ribuan Rupiah · Pilih menu untuk pesan langsung.",
     },
     cart: {
-      title: "Keranjang Pesanan",
+      title: "Keranjang & Checkout",
       payTitle: "Pembayaran Pesanan",
       empty: "Keranjang masih kosong. Pilih menu favoritmu terlebih dulu.",
       browseBtn: "Pilih Menu",
-      orderType: "Tipe Pesanan",
+      soldOutRemovedNote: "Menu berikut sedang habis dan tidak ikut dihitung:",
+      removeSoldOutBtn: "Hapus",
+      orderType: "Pilihan Pesanan",
       dineIn: "Makan di tempat",
-      takeaway: "Bawa pulang",
+      takeaway: "Ambil sendiri",
       nameLabel: "Nama Pemesan",
       namePlaceholder: "Contoh: Budi",
-      tableLabel: "No. Meja (Opsional)",
-      tablePlaceholder: "Contoh: 04",
-      phoneLabel: "No. WhatsApp Aktif",
+      tableLabel: "Nomor Meja",
+      tablePlaceholder: "Contoh: 5",
+      phoneLabel: "Nomor WA Pemesan",
       phonePlaceholder: "Contoh: 081234567890",
-      notesLabel: "Catatan Pesanan",
+      notesLabel: "Catatan Pesanan (Opsional)",
       notesPlaceholder: "Contoh: less sugar, es sedikit, pedas sedang",
       paymentMethodLabel: "Pilih Metode Pembayaran",
       confirmCheckLabel:
         "Saya memastikan pesanan ini benar dan siap melampirkan bukti pembayaran via WhatsApp.",
       privacyNote:
-        "Nama & no. WhatsApp tidak disimpan di browser/server — hanya dikirim ke WhatsApp resmi WARUNGOMAH.ID saat kamu menekan tombol konfirmasi.",
+        "Total harga selalu dihitung ulang otomatis dari data menu resmi. Nama & no. WA tidak disimpan di browser/server.",
+      subtotalLabel: "Subtotal Menu",
+      uniqueCodeLabel: "Kode Unik (3 digit Order ID)",
       totalLabel: "Total Pembayaran",
       continueBtn: "Lanjut ke Pembayaran",
-      nameRequired: "Silakan isi nama pemesan minimal 2 huruf.",
+      closedCheckoutBtn: "Sedang Tutup (Buka jam {time})",
+      nameRequired: "Silakan isi nama pemesan terlebih dulu.",
       phoneRequired:
         "Masukkan nomor WhatsApp aktif yang valid (contoh: 081234567890).",
       confirmRequired:
         "Centang konfirmasi pesanan terlebih dulu untuk melanjutkan.",
-      orderIdLabel: "Kode Pesanan",
-      statusPending: "Menunggu Verifikasi Dana Masuk",
+      orderIdLabel: "Order ID",
+      timerLabel: "Selesaikan pembayaran dalam",
+      expiredMsg: "Waktu pembayaran habis, silakan pesan ulang",
+      payExactNote: "Bayar tepat sejumlah ini ya",
       qrisGuide:
-        "Scan kode QRIS di atas memakai aplikasi m-banking atau e-wallet, lalu bayar sesuai nominal total.",
+        "Scan kode QRIS di atas memakai aplikasi m-banking atau e-wallet sesuai nominal tepat di atas.",
       qrisMissingTitle: "Gambar QRIS belum dipasang",
       qrisMissingBody:
-        "Simpan gambar QRIS asli WARUNGOMAH.ID di folder public/qris.png agar otomatis tampil di sini.",
+        "Simpan gambar QRIS asli di folder public/qris.png atau ubah SHOP_CONFIG.payment.qrisImage di bagian atas src/App.tsx.",
       danaMissingBody:
-        "Nomor DANA belum diisi. Ubah nilai PAYMENT_CONFIG.dana.number di src/App.tsx.",
+        "Nomor DANA belum diisi. Ubah SHOP_CONFIG.payment.dana.number di bagian atas src/App.tsx.",
       seabankMissingBody:
-        "Nomor rekening SeaBank belum diisi. Ubah nilai PAYMENT_CONFIG.seabank.accountNumber di src/App.tsx.",
-      accountHolder: "Atas Nama",
+        "Nomor rekening SeaBank belum diisi. Ubah SHOP_CONFIG.payment.seabank.accountNumber di bagian atas src/App.tsx.",
+      accountHolder: "Nama Penerima",
       copyNumber: "Salin Nomor",
-      copied: "Tersalin",
-      confirmWaBtn: "Kirim Bukti & Konfirmasi via WhatsApp",
+      copied: "Nomor tersalin",
+      waReminder: "Jangan lupa lampirkan bukti pembayarannya di WhatsApp ya",
+      confirmWaBtn: "Saya Sudah Bayar, Kirim Bukti",
       cooldownBtn: "Tunggu {s} dtk sebelum kirim ulang",
+      reorderBtn: "Pesan Ulang",
       backEditBtn: "Ubah Pesanan",
       doneClearBtn: "Selesai & Kosongkan Data",
       manualNote:
@@ -1314,15 +1612,19 @@ const UI_COPY = {
     hero: {
       titleLine1: "WARUNGOMAH.ID",
       hoursLabel: "Service",
-      hoursValue: "Dine-in · Takeaway",
+      hoursValue: "Dine-in · Self Pickup",
       waLabel: "WhatsApp",
       desc: "A fresh green hangout spot in Singaparna for coffee, non-coffee drinks, heavy meals, noodles, and snacks with friends.",
       ctaMenu: "MENU & ORDER",
       sideLeftLabel: "TARO LATTE",
       sideRightLabel: "RED VELVET LATTE",
     },
+    status: {
+      openUntil: "Open until {time}",
+      closedUntil: "We are currently closed, reopening at {time}",
+    },
     highlights: {
-      title: "Fresh in the cup, cozy for WFC & hangouts.",
+      title: "Hearty meals & fresh drinks, every day.",
       dayBtn: "Morning / Day",
       nightBtn: "Night / Relax",
     },
@@ -1335,52 +1637,63 @@ const UI_COPY = {
       itemsUnit: "items",
       photoSoon: "Photo coming soon",
       addBtn: "Add",
+      soldOut: "Habis",
       bestSeller: "Best Seller",
       priceNote: "Prices in thousands IDR · Select an item to order directly.",
     },
     cart: {
-      title: "Order Cart",
+      title: "Cart & Checkout",
       payTitle: "Order Payment",
       empty: "Your cart is empty. Pick your favorite menu items first.",
       browseBtn: "Browse Menu",
+      soldOutRemovedNote:
+        "The following items are sold out and excluded from totals:",
+      removeSoldOutBtn: "Remove",
       orderType: "Order Type",
       dineIn: "Dine-in",
-      takeaway: "Takeaway",
+      takeaway: "Self Pickup",
       nameLabel: "Customer Name",
       namePlaceholder: "e.g. Budi",
-      tableLabel: "Table No. (Optional)",
-      tablePlaceholder: "e.g. 04",
-      phoneLabel: "Active WhatsApp No.",
+      tableLabel: "Table Number",
+      tablePlaceholder: "e.g. 5",
+      phoneLabel: "Customer WhatsApp No.",
       phonePlaceholder: "e.g. 081234567890",
-      notesLabel: "Order Notes",
+      notesLabel: "Order Notes (Optional)",
       notesPlaceholder: "e.g. less sugar, less ice, medium spicy",
       paymentMethodLabel: "Choose Payment Method",
       confirmCheckLabel:
         "I confirm this order is genuine and I am ready to attach payment proof via WhatsApp.",
       privacyNote:
-        "Your name & WhatsApp number are not stored in the browser or server — they are only sent to WARUNGOMAH.ID's official WhatsApp when you confirm.",
+        "Totals are always recalculated from official menu data. Name & WhatsApp number are not saved in browser/server storage.",
+      subtotalLabel: "Menu Subtotal",
+      uniqueCodeLabel: "Unique Code (3-digit Order ID)",
       totalLabel: "Total Payment",
       continueBtn: "Proceed to Payment",
-      nameRequired: "Please enter a name with at least 2 letters.",
+      closedCheckoutBtn: "Closed (Opens at {time})",
+      nameRequired: "Please enter customer name first.",
       phoneRequired:
         "Please enter a valid active WhatsApp number (e.g. 081234567890).",
       confirmRequired: "Please tick the order confirmation checkbox first.",
-      orderIdLabel: "Order Code",
-      statusPending: "Awaiting Fund Verification",
+      orderIdLabel: "Order ID",
+      timerLabel: "Complete payment within",
+      expiredMsg: "Payment time expired, please reorder",
+      payExactNote: "Please pay this exact amount",
       qrisGuide:
-        "Scan the QRIS code above using any banking app or e-wallet, then pay the exact total amount.",
+        "Scan the QRIS code above using any banking app or e-wallet and transfer the exact amount shown.",
       qrisMissingTitle: "QRIS image not uploaded yet",
       qrisMissingBody:
-        "Place WARUNGOMAH.ID's official QRIS image at public/qris.png to display it here.",
+        "Place your QRIS image at public/qris.png or update SHOP_CONFIG.payment.qrisImage at the top of src/App.tsx.",
       danaMissingBody:
-        "DANA number is not configured yet. Update PAYMENT_CONFIG.dana.number in src/App.tsx.",
+        "DANA number is not configured yet. Update SHOP_CONFIG.payment.dana.number at the top of src/App.tsx.",
       seabankMissingBody:
-        "SeaBank account number is not configured yet. Update PAYMENT_CONFIG.seabank.accountNumber in src/App.tsx.",
-      accountHolder: "Account Name",
+        "SeaBank account number is not configured yet. Update SHOP_CONFIG.payment.seabank.accountNumber at the top of src/App.tsx.",
+      accountHolder: "Recipient Name",
       copyNumber: "Copy Number",
-      copied: "Copied",
-      confirmWaBtn: "Send Receipt & Confirm via WhatsApp",
+      copied: "Number copied",
+      waReminder: "Don't forget to attach your payment receipt in WhatsApp",
+      confirmWaBtn: "I've Paid, Send Receipt",
       cooldownBtn: "Wait {s}s before resending",
+      reorderBtn: "Reorder",
       backEditBtn: "Edit Order",
       doneClearBtn: "Done & Clear Data",
       manualNote:
@@ -1421,7 +1734,7 @@ function QrisImage({
   const [idx, setIdx] = useState(0);
   const [failedAll, setFailedAll] = useState(false);
 
-  if (failedAll) {
+  if (failedAll || QRIS_IMAGE_CANDIDATES.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-[#163826]/25 bg-[#F6F9F2] px-[1.25rem] py-[2rem] text-center">
         <span className="inline-flex h-12 w-12 items-center justify-center rounded-2xl bg-[#163826]/10 text-[#163826]">
@@ -1440,11 +1753,11 @@ function QrisImage({
   return (
     <div className="overflow-hidden rounded-2xl border border-[#163826]/15 bg-white p-[0.75rem]">
       <img
-        src={PAYMENT_CONFIG.qrisImageCandidates[idx]}
-        alt={`QRIS ${PAYMENT_CONFIG.qrisMerchantName}`}
+        src={QRIS_IMAGE_CANDIDATES[idx]}
+        alt={`QRIS ${SHOP_CONFIG.payment.qrisMerchantName}`}
         className="mx-auto max-h-[16rem] w-auto object-contain"
         onError={() => {
-          if (idx < PAYMENT_CONFIG.qrisImageCandidates.length - 1) {
+          if (idx < QRIS_IMAGE_CANDIDATES.length - 1) {
             setIdx((p) => p + 1);
           } else {
             setFailedAll(true);
@@ -1663,7 +1976,9 @@ function MenuSquareImage({
   if (exhausted || sources.length === 0) {
     return (
       <div
-        className="flex h-full w-full flex-col items-center justify-center p-[1.5rem] text-center text-[#1E352B]"
+        className={`flex h-full w-full flex-col items-center justify-center p-[1.5rem] text-center text-[#1E352B] transition ${
+          item.available ? "" : "opacity-60 grayscale"
+        }`}
         style={{
           background:
             "radial-gradient(ellipse 75% 75% at 50% 45%, #FFFFFF 0%, #EDF4E6 60%, #D5E6C9 100%)",
@@ -1690,7 +2005,9 @@ function MenuSquareImage({
 
   return (
     <div
-      className="h-full w-full"
+      className={`h-full w-full transition ${
+        item.available ? "" : "opacity-60 grayscale"
+      }`}
       style={
         isCutout
           ? {
@@ -1793,7 +2110,7 @@ function LogoMark({ className = "h-11 w-11" }: { className?: string }) {
   );
 }
 
-export function App() {
+function CustomerApp() {
   const [lang, setLang] = useState<Lang>("id");
   const [mode, setMode] = useState<"day" | "night">("day");
   const [prevMode, setPrevMode] = useState<"day" | "night">("day");
@@ -1806,12 +2123,14 @@ export function App() {
   const [copiedPayKey, setCopiedPayKey] = useState<PaymentMethod | null>(null);
   const [expandedReviewId, setExpandedReviewId] = useState<string | null>(null);
 
-  // Hanya simpan ID, varian, dan jumlah ke localStorage (TANPA data pribadi & harga)
+  // Cart di localStorage HANYA menyimpan id menu, varian, dan jumlah (TANPA harga & data pribadi)
   const [storedCart, setStoredCart] =
     useState<StoredCartEntry[]>(loadStoredCart);
-  const cart = useMemo(() => hydrateCart(storedCart), [storedCart]);
 
-  // Data pribadi hanya disimpan di memori sementara tab (tidak pernah ke localStorage)
+  // Waktu aktual untuk cek jam operasional otomatis & timer pembayaran 15 menit
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Data checkout & pembayaran hanya disimpan di memori sementara tab
   const [cartOpen, setCartOpen] = useState(false);
   const [checkoutStep, setCheckoutStep] = useState<"cart" | "payment">("cart");
   const [orderType, setOrderType] = useState<OrderType>("dine-in");
@@ -1824,8 +2143,18 @@ export function App() {
   const [honeypot, setHoneypot] = useState("");
   const [orderError, setOrderError] = useState("");
   const [orderCode, setOrderCode] = useState("");
+  const [orderUniqueCode, setOrderUniqueCode] = useState(0);
+  const [paymentExpiresAt, setPaymentExpiresAt] = useState<number | null>(null);
   const [lastOrderSignature, setLastOrderSignature] = useState("");
   const [waCooldown, setWaCooldown] = useState(0);
+  const [menuItems, setMenuItems] = useState<MenuItem[]>(MENU_ITEMS);
+  const [totalMeja, setTotalMeja] = useState<number>(SHOP_CONFIG.totalMeja);
+  const [tableTouched, setTableTouched] = useState(false);
+  const [submittingOrder, setSubmittingOrder] = useState(false);
+  const [serverOrder, setServerOrder] = useState<ServerOrder | null>(null);
+  const [paidPopupOrder, setPaidPopupOrder] = useState<ServerOrder | null>(
+    null,
+  );
 
   const heroRef = useRef<HTMLElement>(null);
   const lenisRef = useRef<Lenis | null>(null);
@@ -1833,25 +2162,114 @@ export function App() {
   const t = UI_COPY[lang];
   const branch = BRANCHES[0];
 
+  const menuById = useMemo(
+    () => new Map(menuItems.map((item) => [item.id, item])),
+    [menuItems],
+  );
+
+  // Sinkronisasi menu & total meja dari Supabase (real-time)
+  useEffect(() => {
+    if (!supabase) return;
+    const client = supabase;
+    const load = async () => {
+      const [{ data: rows }, { data: settings }] = await Promise.all([
+        client
+          .from("menus")
+          .select("*")
+          .order("sort_order", { ascending: true }),
+        client.rpc("get_public_settings"),
+      ]);
+      if (Array.isArray(rows) && rows.length > 0) {
+        setMenuItems((rows as MenuRow[]).map(mapRowToMenuItem));
+      }
+      if (
+        settings &&
+        typeof (settings as { total_meja?: number }).total_meja === "number"
+      ) {
+        setTotalMeja((settings as { total_meja: number }).total_meja);
+      }
+    };
+    void load();
+
+    const channel = client
+      .channel("menus-live-updates")
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "menus" },
+        (payload) => {
+          const updated = payload.new as MenuRow;
+          if (updated?.id) {
+            setMenuItems((prev) =>
+              prev.map((m) =>
+                m.id === updated.id ? mapRowToMenuItem(updated) : m,
+              ),
+            );
+          }
+        },
+      )
+      .subscribe();
+
+    return () => {
+      void client.removeChannel(channel);
+    };
+  }, []);
+
   const categoryItems = useMemo(
-    () => MENU_ITEMS.filter((item) => item.category === activeCategory),
-    [activeCategory],
+    () => menuItems.filter((item) => item.category === activeCategory),
+    [menuItems, activeCategory],
   );
   const activeItem = categoryItems[activeItemIdx] ?? categoryItems[0];
 
+  // Menu yang tersimpan di cart lama namun statusnya diubah menjadi Habis (available: false)
+  const soldOutInCartEntries = useMemo(
+    () =>
+      storedCart.filter((entry) => {
+        const item = menuById.get(entry.itemId);
+        return item && !item.available;
+      }),
+    [storedCart],
+  );
+
+  // Selalu hitung ulang harga & total dari MENU_ITEMS asli
+  const verifiedOrder = useMemo(
+    () =>
+      calculateVerifiedOrder(
+        storedCart,
+        checkoutStep === "payment" ? orderUniqueCode : 0,
+      ),
+    [storedCart, checkoutStep, orderUniqueCode],
+  );
+
   const totalItems = useMemo(
-    () => cart.reduce((sum, entry) => sum + entry.qty, 0),
-    [cart],
+    () => verifiedOrder.items.reduce((sum, entry) => sum + entry.qty, 0),
+    [verifiedOrder.items],
   );
-  const totalAmount = useMemo(
-    () => cart.reduce((sum, entry) => sum + entry.unitPrice * entry.qty, 0),
-    [cart],
-  );
+
+  const shopStatus = useMemo(() => getShopOpenStatus(new Date(nowMs)), [nowMs]);
+
+  const remainingSeconds =
+    paymentExpiresAt !== null
+      ? Math.max(0, Math.ceil((paymentExpiresAt - nowMs) / 1000))
+      : 0;
+  const isPaymentExpired =
+    checkoutStep === "payment" &&
+    paymentExpiresAt !== null &&
+    remainingSeconds <= 0;
+
+  const hasCustomerName = sanitizeText(customerName, 50).length > 0;
+  const hasCustomerPhone = customerPhone.trim().length > 0;
+  const isCheckoutButtonDisabled =
+    !shopStatus.isOpen ||
+    verifiedOrder.items.length === 0 ||
+    !hasCustomerName ||
+    !hasCustomerPhone;
 
   useEffect(() => {
     document.title = "WARUNGOMAH.ID — Just Quality Coffee";
     try {
-      window.localStorage.removeItem(LEGACY_CART_STORAGE_KEY);
+      for (const oldKey of LEGACY_CART_STORAGE_KEYS) {
+        window.localStorage.removeItem(oldKey);
+      }
     } catch {
       // Abaikan jika localStorage diblokir browser
     }
@@ -1873,6 +2291,29 @@ export function App() {
       // Abaikan jika penyimpanan browser tidak tersedia
     }
   }, [storedCart]);
+
+  // Sinkronisasi jam operasional (setiap 30 dtk) & timer pembayaran (setiap 1 dtk saat aktif)
+  useEffect(() => {
+    const intervalMs =
+      cartOpen && checkoutStep === "payment" && paymentExpiresAt !== null
+        ? 1000
+        : 30000;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, intervalMs);
+
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setNowMs(Date.now());
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [cartOpen, checkoutStep, paymentExpiresAt]);
 
   useEffect(() => {
     if (waCooldown <= 0) return;
@@ -2003,6 +2444,7 @@ export function App() {
   };
 
   const addToCart = (item: MenuItem, option: PriceOption) => {
+    if (!item.available) return;
     setStoredCart((prev) => {
       const existing = prev.find(
         (entry) => entry.itemId === item.id && entry.variant === option.variant,
@@ -2026,6 +2468,8 @@ export function App() {
     variant: VariantKey,
     delta: number,
   ) => {
+    const item = menuById.get(itemId);
+    if (delta > 0 && (!item || !item.available)) return;
     setStoredCart((prev) =>
       prev
         .map((entry) =>
@@ -2045,20 +2489,38 @@ export function App() {
     );
   };
 
+  const removeSoldOutItems = () => {
+    setStoredCart((prev) =>
+      prev.filter((entry) => menuById.get(entry.itemId)?.available),
+    );
+  };
+
   const handleOpenCart = () => {
+    setNowMs(Date.now());
     setOrderError("");
     setCartOpen(true);
   };
 
-  const handleProceedPayment = () => {
-    // Jebakan bot otomatis (honeypot)
-    if (honeypot.trim().length > 0) {
+  const handleProceedPayment = async () => {
+    // Cek jam operasional terbaru sebelum memproses checkout
+    const currentStatus = getShopOpenStatus(new Date());
+    if (!currentStatus.isOpen) {
+      setNowMs(Date.now());
+      setOrderError(
+        t.status.closedUntil.replace("{time}", currentStatus.openLabel),
+      );
       return;
     }
-    if (cart.length === 0) return;
+
+    // Jebakan bot otomatis (honeypot)
+    if (honeypot.trim().length > 0) return;
+
+    // Hitung ulang menu asli (pastikan minimal 1 menu tersedia)
+    const freshCheck = calculateVerifiedOrder(storedCart, 0);
+    if (freshCheck.items.length === 0) return;
 
     const cleanName = sanitizeText(customerName, 50);
-    if (cleanName.length < 2) {
+    if (cleanName.length === 0) {
       setOrderError(t.cart.nameRequired);
       return;
     }
@@ -2069,6 +2531,14 @@ export function App() {
       return;
     }
 
+    if (orderType === "dine-in") {
+      setTableTouched(true);
+      if (validateTableNumber(tableNo, totalMeja) === null) {
+        setOrderError("Nomor meja tidak valid");
+        return;
+      }
+    }
+
     if (!orderConfirmed) {
       setOrderError(t.cart.confirmRequired);
       return;
@@ -2076,77 +2546,174 @@ export function App() {
 
     const cleanTable = sanitizeText(tableNo, 12);
     const cleanNotes = sanitizeText(orderNotes, 200);
+    const now = Date.now();
+
+    if (supabase) {
+      setSubmittingOrder(true);
+      setOrderError("");
+      const { data, error } = await supabase.rpc("create_order", {
+        p_customer_name: cleanName,
+        p_customer_phone: normalizedPhone,
+        p_order_type: orderType,
+        p_table_no: orderType === "dine-in" ? cleanTable : "",
+        p_items: freshCheck.items.map((entry) => ({
+          item_id: entry.itemId,
+          variant: entry.variant,
+          qty: entry.qty,
+        })),
+        p_payment_method: paymentMethod,
+        p_notes: cleanNotes,
+      });
+      setSubmittingOrder(false);
+      if (error || !data) {
+        setOrderError(error?.message || "Gagal menyimpan pesanan.");
+        return;
+      }
+      const created = data as ServerOrder;
+      setServerOrder(created);
+      setOrderCode(created.order_code);
+      setOrderUniqueCode(created.unique_code);
+      setPaymentMethod(created.payment_method);
+      setPaymentExpiresAt(now + SHOP_CONFIG.paymentTimerMinutes * 60 * 1000);
+      setNowMs(now);
+      setCheckoutStep("payment");
+      return;
+    }
+
     const signature = JSON.stringify({
-      items: cart.map((entry) => [entry.itemId, entry.variant, entry.qty]),
+      items: freshCheck.items.map((entry) => [
+        entry.itemId,
+        entry.variant,
+        entry.qty,
+      ]),
       name: cleanName,
       phone: normalizedPhone,
       type: orderType,
       table: orderType === "dine-in" ? cleanTable : "",
       notes: cleanNotes,
-      method: paymentMethod,
     });
 
+    const timerExpiredOrMissing =
+      paymentExpiresAt === null || paymentExpiresAt <= now;
+
+    setNowMs(now);
     setOrderError("");
-    if (!orderCode || signature !== lastOrderSignature) {
-      setOrderCode(generateOrderCode());
+
+    if (
+      !orderCode ||
+      signature !== lastOrderSignature ||
+      timerExpiredOrMissing
+    ) {
+      const generated = generateOrderIdentity();
+      setOrderCode(generated.orderCode);
+      setOrderUniqueCode(generated.uniqueCode);
+      setPaymentExpiresAt(now + SHOP_CONFIG.paymentTimerMinutes * 60 * 1000);
       setLastOrderSignature(signature);
     }
+
     setCheckoutStep("payment");
   };
 
+  /**
+   * Membangun URL WhatsApp admin dengan harga & total yang DIHITUNG ULANG
+   * langsung dari MENU_ITEMS asli + kode unik 3 digit dari Order ID.
+   */
   const buildWhatsAppOrderUrl = () => {
     const cleanName = sanitizeText(customerName, 50);
     const normalizedPhone = normalizeIndoWhatsApp(customerPhone) ?? "";
+    const waDisplay = normalizedPhone
+      ? formatWaLocalDisplay(normalizedPhone)
+      : "";
     const cleanTable = sanitizeText(tableNo, 12);
     const cleanNotes = sanitizeText(orderNotes, 200);
 
+    // Hitung ulang sekali lagi murni dari data menu asli (anti inspect element)
+    const trustedOrder = calculateVerifiedOrder(storedCart, orderUniqueCode);
+
+    const pesananText =
+      orderType === "dine-in"
+        ? cleanTable
+          ? `Makan di tempat, Meja ${cleanTable}`
+          : "Makan di tempat"
+        : "Ambil sendiri";
+
     const lines = [
-      `Halo *WARUNGOMAH.ID*, saya mau konfirmasi pesanan:`,
-      ``,
-      `Kode Pesanan: *${orderCode}*`,
+      `Halo kak, saya sudah bayar.`,
+      `Order ID: ${orderCode}`,
       `Nama: ${cleanName}`,
-      `No. WhatsApp: +${normalizedPhone}`,
-      `Tipe: ${orderType === "dine-in" ? "Makan di tempat" : "Bawa pulang"}`,
-      orderType === "dine-in" && cleanTable ? `No. Meja: ${cleanTable}` : null,
-      ``,
-      `*Detail Pesanan:*`,
-      ...cart.map((entry, i) => {
+      `No WA: ${waDisplay}`,
+      `Pesanan: ${pesananText}`,
+      ...trustedOrder.items.map((entry) => {
         const varText =
           entry.variant === "Serve"
             ? ""
-            : ` (${variantLabel(entry.variant, "id")})`;
-        return `${i + 1}. ${entry.name}${varText} x${entry.qty} = ${formatRupiah(
+            : ` (${variantLabel(entry.variant, "id").toLowerCase()})`;
+        return `- ${entry.name} x${entry.qty}${varText} = ${formatRupiah(
           entry.unitPrice * entry.qty,
         )}`;
       }),
-      ``,
-      `*Total Bayar: ${formatRupiah(totalAmount)}*`,
-      `Metode Pembayaran: *${paymentMethodLabel(paymentMethod)}*`,
-      cleanNotes ? `Catatan: ${cleanNotes}` : null,
-      ``,
-      `Bukti pembayaran saya lampirkan setelah pesan ini. Terima kasih.`,
-    ].filter((line): line is string => line !== null);
+      `Metode bayar: ${paymentMethodLabel(paymentMethod)}`,
+      `Total dibayar: ${formatRupiah(trustedOrder.grandTotal)} (sudah termasuk kode unik)`,
+      `Catatan: ${cleanNotes || "-"}`,
+      `Berikut bukti pembayarannya ya kak.`,
+    ];
 
-    return `https://wa.me/${WARUNGOMAH_INFO.whatsappNumber}?text=${encodeURIComponent(
+    return `https://wa.me/${CLEAN_ADMIN_WA}?text=${encodeURIComponent(
       lines.join("\n"),
     )}`;
   };
 
   const handleConfirmWaClick = (e: MouseEvent<HTMLAnchorElement>) => {
-    if (waCooldown > 0 || !normalizeIndoWhatsApp(customerPhone)) {
+    const now = Date.now();
+    if (
+      waCooldown > 0 ||
+      !normalizeIndoWhatsApp(customerPhone) ||
+      paymentExpiresAt === null ||
+      now >= paymentExpiresAt
+    ) {
       e.preventDefault();
+      setNowMs(now);
       return;
     }
     setWaCooldown(WA_RESEND_COOLDOWN_SEC);
+    if (serverOrder) {
+      const snap: ServerOrder = {
+        ...serverOrder,
+        payment_method: paymentMethod,
+      };
+      window.setTimeout(() => {
+        setPaidPopupOrder(snap);
+        setStoredCart([]);
+        setCustomerName("");
+        setCustomerPhone("");
+        setOrderNotes("");
+        setTableNo("");
+        setTableTouched(false);
+        setOrderConfirmed(false);
+        setServerOrder(null);
+        setOrderCode("");
+        setOrderUniqueCode(0);
+        setPaymentExpiresAt(null);
+        setCheckoutStep("cart");
+        setCartOpen(false);
+      }, 120);
+    }
+  };
+
+  const handleReorderReset = () => {
+    setOrderCode("");
+    setOrderUniqueCode(0);
+    setPaymentExpiresAt(null);
+    setLastOrderSignature("");
+    setOrderError("");
+    setCheckoutStep("cart");
   };
 
   const handleCopyAddress = async () => {
-    try {
-      await navigator.clipboard.writeText(branch.address);
+    const ok = await copyTextToClipboard(branch.address);
+    if (ok) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
-    } catch {
-      setCopied(false);
     }
   };
 
@@ -2155,12 +2722,10 @@ export function App() {
     value: string,
   ) => {
     if (!isConfiguredValue(value)) return;
-    try {
-      await navigator.clipboard.writeText(value);
+    const ok = await copyTextToClipboard(value);
+    if (ok) {
       setCopiedPayKey(method);
-      window.setTimeout(() => setCopiedPayKey(null), 1800);
-    } catch {
-      setCopiedPayKey(null);
+      window.setTimeout(() => setCopiedPayKey(null), 2200);
     }
   };
 
@@ -2173,11 +2738,17 @@ export function App() {
     setTableNo("");
     setOrderConfirmed(false);
     setOrderCode("");
+    setOrderUniqueCode(0);
+    setPaymentExpiresAt(null);
     setLastOrderSignature("");
     setOrderError("");
     setCheckoutStep("cart");
     setCartOpen(false);
   };
+
+  const statusText = shopStatus.isOpen
+    ? t.status.openUntil.replace("{time}", shopStatus.closeLabel)
+    : t.status.closedUntil.replace("{time}", shopStatus.openLabel);
 
   const normalizedDisplayPhone = normalizeIndoWhatsApp(customerPhone);
 
@@ -2269,7 +2840,7 @@ export function App() {
               type="button"
               onClick={handleOpenCart}
               aria-label={t.cart.title}
-              className={`relative inline-flex items-center justify-center rounded-lg border px-[0.625rem] py-[0.5rem] transition ${
+              className={`relative inline-flex min-h-[40px] items-center justify-center rounded-lg border px-[0.625rem] py-[0.5rem] transition ${
                 scrolled
                   ? "border-white/25 bg-white/10 text-white hover:bg-white/20"
                   : "border-[#163826]/15 bg-white/90 text-[#143623] hover:bg-white"
@@ -2337,7 +2908,7 @@ export function App() {
           }}
         />
 
-        {/* KOPI KIRI */}
+        {/* TARO LATTE KIRI */}
         <div className="pointer-events-none absolute bottom-0 left-1/2 z-[15] -translate-x-[calc(50%+140px)] sm:-translate-x-[calc(50%+215px)] lg:-translate-x-[calc(50%+245px)] xl:-translate-x-[calc(50%+300px)]">
           <div className="relative flex flex-col items-center">
             <span className="relative z-30 mb-0 hidden translate-y-4 rounded-full border border-white/30 bg-[#143623]/85 px-[0.875rem] py-[0.25rem] text-[0.625rem] font-bold tracking-[0.16em] text-white backdrop-blur-sm md:inline-block lg:translate-y-6">
@@ -2357,13 +2928,13 @@ export function App() {
           </div>
         </div>
 
-        {/* MATCHA TENGAH */}
+        {/* MATCHA LATTE TENGAH */}
         <div className="pointer-events-none absolute bottom-0 left-1/2 z-20 -translate-x-1/2">
           <div className="hero-parallax-main">
             <div className="relative h-[54svh] w-[20rem] translate-y-[10%] sm:h-[58svh] sm:w-[27rem] lg:h-[62svh] lg:w-[33rem] xl:h-[64svh] xl:w-[39rem]">
               <SmartImage
                 sources={HERO_MATCHA_CANDIDATES}
-                alt="Minuman WARUNGOMAH.ID"
+                alt="Matcha Latte WARUNGOMAH.ID"
                 loading="eager"
                 className="h-full w-full origin-bottom scale-[1.14] object-contain object-bottom"
                 style={{
@@ -2374,7 +2945,7 @@ export function App() {
           </div>
         </div>
 
-        {/* KOPI KANAN */}
+        {/* RED VELVET LATTE KANAN */}
         <div className="pointer-events-none absolute bottom-0 left-1/2 z-[15] translate-x-[calc(-50%+140px)] sm:translate-x-[calc(-50%+215px)] lg:translate-x-[calc(-50%+245px)] xl:translate-x-[calc(-50%+300px)]">
           <div className="relative flex flex-col items-center">
             <span className="relative z-30 mb-0 hidden translate-y-4 rounded-full border border-white/30 bg-[#143623]/85 px-[0.875rem] py-[0.25rem] text-[0.625rem] font-bold tracking-[0.16em] text-white backdrop-blur-sm md:inline-block lg:translate-y-6">
@@ -2438,7 +3009,7 @@ export function App() {
           <a
             href="#menu"
             onClick={(e) => handleNavClick(e, "#menu")}
-            className="mt-[0.75rem] inline-flex items-center gap-[0.5rem] rounded-md bg-[#163826] px-[1rem] py-[0.5rem] text-[0.6875rem] font-extrabold tracking-[0.12em] text-white transition hover:bg-[#235238]"
+            className="mt-[0.75rem] inline-flex min-h-[40px] items-center gap-[0.5rem] rounded-md bg-[#163826] px-[1rem] py-[0.5rem] text-[0.6875rem] font-extrabold tracking-[0.12em] text-white transition hover:bg-[#235238]"
           >
             {t.hero.ctaMenu} <ArrowRight className="h-3.5 w-3.5" />
           </a>
@@ -2466,7 +3037,7 @@ export function App() {
             <a
               href="#menu"
               onClick={(e) => handleNavClick(e, "#menu")}
-              className="inline-flex shrink-0 items-center gap-[0.375rem] rounded-md bg-[#163826] px-[0.875rem] py-[0.5rem] text-[0.6875rem] font-extrabold tracking-[0.1em] text-white"
+              className="inline-flex min-h-[44px] shrink-0 items-center gap-[0.375rem] rounded-md bg-[#163826] px-[0.875rem] py-[0.5rem] text-[0.6875rem] font-extrabold tracking-[0.1em] text-white"
             >
               {t.hero.ctaMenu} <ArrowRight className="h-3.5 w-3.5" />
             </a>
@@ -2507,7 +3078,7 @@ export function App() {
               href={WARUNGOMAH_INFO.googleMapsUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-[0.375rem] rounded-full border border-white/25 px-[0.875rem] py-[0.375rem] text-[0.75rem] font-medium transition hover:bg-white/10"
+              className="inline-flex min-h-[36px] items-center gap-[0.375rem] rounded-full border border-white/25 px-[0.875rem] py-[0.375rem] text-[0.75rem] font-medium transition hover:bg-white/10"
             >
               {t.reviews.openMaps} <ExternalLink className="h-3 w-3" />
             </a>
@@ -2593,7 +3164,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => handleModeChange("day")}
-                className={`inline-flex items-center gap-[0.375rem] rounded-full px-[1rem] py-[0.5rem] transition duration-500 ${
+                className={`inline-flex min-h-[40px] items-center gap-[0.375rem] rounded-full px-[1rem] py-[0.5rem] transition duration-500 ${
                   mode === "day"
                     ? "bg-[#1E352B] text-[#F6F5F0]"
                     : "opacity-75 hover:opacity-100"
@@ -2604,7 +3175,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => handleModeChange("night")}
-                className={`inline-flex items-center gap-[0.375rem] rounded-full px-[1rem] py-[0.5rem] transition duration-500 ${
+                className={`inline-flex min-h-[40px] items-center gap-[0.375rem] rounded-full px-[1rem] py-[0.5rem] transition duration-500 ${
                   mode === "night"
                     ? "bg-[#DCE5D6] text-[#1E352B]"
                     : "opacity-75 hover:opacity-100"
@@ -2670,6 +3241,19 @@ export function App() {
       {/* MENU & PEMESANAN */}
       <section id="menu" className="scroll-mt-20 py-[5rem]">
         <div className="mx-auto w-[92%] max-w-6xl">
+          {/* Status Jam Operasional Otomatis */}
+          <div
+            role="status"
+            className={`mb-[1.5rem] flex items-center gap-[0.625rem] rounded-2xl border px-[1rem] py-[0.75rem] text-[0.875rem] font-bold ${
+              shopStatus.isOpen
+                ? "border-[#163826]/15 bg-[#EBF0E6] text-[#163826]"
+                : "border-amber-300 bg-amber-50 text-amber-900"
+            }`}
+          >
+            <Clock className="h-4 w-4 shrink-0" />
+            <span>{statusText}</span>
+          </div>
+
           <div className="grid gap-[1.5rem] lg:grid-cols-12 lg:items-stretch">
             <aside className="flex flex-col lg:col-span-3">
               <WordRevealTitle
@@ -2686,7 +3270,7 @@ export function App() {
                     <button
                       key={cat}
                       onClick={() => handleCategoryChange(cat)}
-                      className={`flex items-center justify-between rounded-2xl px-[1rem] py-[0.625rem] text-left text-[0.875rem] font-medium transition ${
+                      className={`flex min-h-[44px] items-center justify-between rounded-2xl px-[1rem] py-[0.625rem] text-left text-[0.875rem] font-medium transition ${
                         active
                           ? "bg-[#1E352B] text-[#F6F5F0]"
                           : "bg-white text-[#2F443A] hover:bg-[#EBF0E6]"
@@ -2725,7 +3309,13 @@ export function App() {
 
             <div className="lg:col-span-4">
               {activeItem && (
-                <div className="flex h-full flex-col overflow-hidden rounded-3xl border border-[#1E352B]/10 bg-white">
+                <div
+                  className={`flex h-full flex-col overflow-hidden rounded-3xl border bg-white ${
+                    activeItem.available
+                      ? "border-[#1E352B]/10"
+                      : "border-stone-300"
+                  }`}
+                >
                   <div className="relative aspect-square w-full shrink-0 overflow-hidden bg-[#EBF0E6]">
                     <AnimatePresence mode="wait">
                       <motion.div
@@ -2746,16 +3336,26 @@ export function App() {
                       </motion.div>
                     </AnimatePresence>
 
-                    {activeItem.badge && (
-                      <span className="pointer-events-none absolute left-[0.875rem] top-[0.875rem] z-10 inline-flex -rotate-3 items-center gap-[0.3rem] rounded-full border-2 border-[#163826] bg-[#C4FF00] px-[0.75rem] py-[0.25rem] text-[0.6875rem] font-black uppercase tracking-[0.08em] text-[#143623] shadow-md">
-                        <Star className="h-3 w-3 fill-[#143623] text-[#143623]" />
-                        {activeItem.badge}
+                    {!activeItem.available ? (
+                      <span className="pointer-events-none absolute left-[0.875rem] top-[0.875rem] z-10 inline-flex items-center rounded-full border border-stone-500/40 bg-stone-800 px-[0.875rem] py-[0.3rem] text-[0.75rem] font-black uppercase tracking-[0.1em] text-white shadow-md">
+                        {t.menu.soldOut}
                       </span>
+                    ) : (
+                      activeItem.badge && (
+                        <span className="pointer-events-none absolute left-[0.875rem] top-[0.875rem] z-10 inline-flex -rotate-3 items-center gap-[0.3rem] rounded-full border-2 border-[#163826] bg-[#C4FF00] px-[0.75rem] py-[0.25rem] text-[0.6875rem] font-black uppercase tracking-[0.08em] text-[#143623] shadow-md">
+                          <Star className="h-3 w-3 fill-[#143623] text-[#143623]" />
+                          {activeItem.badge}
+                        </span>
+                      )
                     )}
                   </div>
 
                   <div className="px-[1rem] pb-[0.75rem] pt-[0.875rem]">
-                    <div className="flex items-center justify-between gap-[0.75rem]">
+                    <div
+                      className={`flex items-center justify-between gap-[0.75rem] ${
+                        activeItem.available ? "" : "opacity-60"
+                      }`}
+                    >
                       <div className="flex min-h-[2.75rem] min-w-0 flex-1 items-center">
                         <h3 className="line-clamp-2 font-serif text-[1.125rem] font-semibold leading-snug text-[#1E352B]">
                           {activeItem.name}
@@ -2778,16 +3378,31 @@ export function App() {
                         <button
                           key={opt.variant}
                           type="button"
+                          disabled={!activeItem.available}
                           onClick={() => addToCart(activeItem, opt)}
-                          className="inline-flex flex-1 items-center justify-center gap-[0.375rem] whitespace-nowrap rounded-xl bg-[#163826] px-[0.875rem] py-[0.5rem] text-[0.75rem] font-bold text-white transition hover:bg-[#235238]"
+                          className={`inline-flex min-h-[46px] flex-1 items-center justify-center gap-[0.375rem] whitespace-nowrap rounded-xl px-[0.875rem] py-[0.625rem] text-[0.8125rem] font-bold transition ${
+                            activeItem.available
+                              ? "bg-[#163826] text-white hover:bg-[#235238]"
+                              : "cursor-not-allowed bg-stone-200 text-stone-500"
+                          }`}
                         >
-                          <Plus className="h-3.5 w-3.5 shrink-0" />
-                          <span>
-                            {opt.variant === "Serve"
-                              ? t.menu.addBtn
-                              : opt.label[lang]}{" "}
-                            · {formatRupiah(opt.amount)}
-                          </span>
+                          {activeItem.available ? (
+                            <>
+                              <Plus className="h-4 w-4 shrink-0" />
+                              <span>
+                                {opt.variant === "Serve"
+                                  ? t.menu.addBtn
+                                  : opt.label[lang]}{" "}
+                                · {formatRupiah(opt.amount)}
+                              </span>
+                            </>
+                          ) : (
+                            <span>
+                              {opt.variant === "Serve"
+                                ? t.menu.soldOut
+                                : `${opt.label[lang]} · ${t.menu.soldOut}`}
+                            </span>
+                          )}
                         </button>
                       ))}
                     </div>
@@ -2799,19 +3414,19 @@ export function App() {
                       <button
                         onClick={() => stepItem(-1)}
                         aria-label="Sebelumnya"
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#1E352B]/20 text-[#1E352B] transition hover:bg-[#EBF0E6]"
+                        className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-[#1E352B]/20 text-[#1E352B] transition hover:bg-[#EBF0E6]"
                       >
-                        <ChevronLeft className="h-3.5 w-3.5" />
+                        <ChevronLeft className="h-4 w-4" />
                       </button>
-                      <span className="min-w-[3rem] text-center text-[0.6875rem] font-medium">
+                      <span className="min-w-[3rem] text-center text-[0.75rem] font-medium">
                         {activeItemIdx + 1} / {categoryItems.length}
                       </span>
                       <button
                         onClick={() => stepItem(1)}
                         aria-label="Berikutnya"
-                        className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#1E352B]/20 text-[#1E352B] transition hover:bg-[#EBF0E6]"
+                        className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-[#1E352B]/20 text-[#1E352B] transition hover:bg-[#EBF0E6]"
                       >
-                        <ChevronRight className="h-3.5 w-3.5" />
+                        <ChevronRight className="h-4 w-4" />
                       </button>
                     </div>
                   </div>
@@ -2820,7 +3435,7 @@ export function App() {
             </div>
 
             <div className="lg:relative lg:col-span-5">
-              <div className="flex max-h-[26rem] flex-col overflow-hidden rounded-3xl border border-[#1E352B]/10 bg-white lg:absolute lg:inset-0 lg:max-h-none">
+              <div className="flex max-h-[28rem] flex-col overflow-hidden rounded-3xl border border-[#1E352B]/10 bg-white lg:absolute lg:inset-0 lg:max-h-none">
                 <div className="flex shrink-0 items-center justify-between border-b border-[#1E352B]/10 bg-[#F9F8F4] px-[1.25rem] py-[0.875rem]">
                   <span className="text-[0.75rem] font-bold uppercase tracking-[0.14em] text-[#1E352B]">
                     {activeCategory}
@@ -2837,40 +3452,65 @@ export function App() {
                   {categoryItems.map((item, idx) => {
                     const selected = idx === activeItemIdx;
                     const defaultOpt = parsePriceOptions(item)[0];
+                    const isSoldOut = !item.available;
                     return (
                       <div
                         key={item.id}
                         className={`flex items-center justify-between gap-[0.5rem] rounded-xl px-[0.75rem] py-[0.5rem] transition ${
-                          selected
-                            ? "bg-[#1E352B] text-[#F6F5F0]"
-                            : "text-[#1E352B] hover:bg-[#EBF0E6]"
+                          isSoldOut
+                            ? selected
+                              ? "bg-stone-300 text-stone-700"
+                              : "bg-stone-100/80 text-stone-500"
+                            : selected
+                              ? "bg-[#1E352B] text-[#F6F5F0]"
+                              : "text-[#1E352B] hover:bg-[#EBF0E6]"
                         }`}
                       >
                         <button
                           type="button"
                           onClick={() => setActiveItemIdx(idx)}
-                          className="flex min-w-0 flex-1 items-center justify-between gap-[0.75rem] text-left"
+                          className={`flex min-h-[40px] min-w-0 flex-1 items-center justify-between gap-[0.75rem] text-left ${
+                            isSoldOut ? "opacity-75" : ""
+                          }`}
                         >
                           <span className="flex min-w-0 flex-1 flex-col gap-[0.15rem]">
-                            <span className="text-[0.875rem] font-medium leading-snug">
+                            <span
+                              className={`text-[0.875rem] font-medium leading-snug ${
+                                isSoldOut
+                                  ? "line-through decoration-stone-400"
+                                  : ""
+                              }`}
+                            >
                               {item.name}
                             </span>
-                            {item.badge && (
-                              <span
-                                className={`inline-flex w-fit items-center gap-[0.25rem] rounded-full px-[0.5rem] py-[0.1rem] text-[0.5625rem] font-black uppercase tracking-[0.07em] ${
-                                  selected
-                                    ? "bg-[#C4FF00] text-[#143623]"
-                                    : "bg-[#163826] text-[#C4FF00]"
-                                }`}
-                              >
-                                <Star className="h-2.5 w-2.5 fill-current" />
-                                {t.menu.bestSeller}
-                              </span>
-                            )}
+                            <span className="flex flex-wrap items-center gap-[0.3rem]">
+                              {isSoldOut ? (
+                                <span className="inline-flex w-fit items-center rounded-full bg-stone-600 px-[0.5rem] py-[0.1rem] text-[0.5625rem] font-black uppercase tracking-[0.07em] text-white">
+                                  {t.menu.soldOut}
+                                </span>
+                              ) : (
+                                item.badge && (
+                                  <span
+                                    className={`inline-flex w-fit items-center gap-[0.25rem] rounded-full px-[0.5rem] py-[0.1rem] text-[0.5625rem] font-black uppercase tracking-[0.07em] ${
+                                      selected
+                                        ? "bg-[#C4FF00] text-[#143623]"
+                                        : "bg-[#163826] text-[#C4FF00]"
+                                    }`}
+                                  >
+                                    <Star className="h-2.5 w-2.5 fill-current" />
+                                    {t.menu.bestSeller}
+                                  </span>
+                                )
+                              )}
+                            </span>
                           </span>
                           <span
                             className={`shrink-0 whitespace-nowrap font-serif text-[1.0625rem] font-semibold tabular-nums ${
-                              selected ? "text-[#F6F5F0]" : "text-[#1E352B]"
+                              isSoldOut
+                                ? "text-stone-500"
+                                : selected
+                                  ? "text-[#F6F5F0]"
+                                  : "text-[#1E352B]"
                             }`}
                           >
                             {item.price}
@@ -2878,19 +3518,31 @@ export function App() {
                         </button>
                         <button
                           type="button"
+                          disabled={isSoldOut}
                           onClick={() => {
+                            if (isSoldOut) return;
                             setActiveItemIdx(idx);
                             addToCart(item, defaultOpt);
                           }}
-                          aria-label={`${t.menu.addBtn} ${item.name}`}
-                          title={`${t.menu.addBtn} (${defaultOpt.label[lang]} · ${formatRupiah(defaultOpt.amount)})`}
-                          className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition ${
-                            selected
-                              ? "bg-[#C4FF00] text-[#143623] hover:bg-[#D2FF33]"
-                              : "bg-[#163826]/10 text-[#163826] hover:bg-[#163826] hover:text-white"
+                          aria-label={
+                            isSoldOut
+                              ? `${item.name} ${t.menu.soldOut}`
+                              : `${t.menu.addBtn} ${item.name}`
+                          }
+                          title={
+                            isSoldOut
+                              ? t.menu.soldOut
+                              : `${t.menu.addBtn} (${defaultOpt.label[lang]} · ${formatRupiah(defaultOpt.amount)})`
+                          }
+                          className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition ${
+                            isSoldOut
+                              ? "cursor-not-allowed bg-stone-200 text-stone-400"
+                              : selected
+                                ? "bg-[#C4FF00] text-[#143623] hover:bg-[#D2FF33]"
+                                : "bg-[#163826]/10 text-[#163826] hover:bg-[#163826] hover:text-white"
                           }`}
                         >
-                          <Plus className="h-3.5 w-3.5" />
+                          <Plus className="h-4 w-4" />
                         </button>
                       </div>
                     );
@@ -2950,7 +3602,7 @@ export function App() {
                 <div className="mt-[1.25rem] flex flex-wrap gap-[0.5rem]">
                   <button
                     onClick={handleCopyAddress}
-                    className="inline-flex items-center gap-[0.375rem] rounded-full border border-white/30 bg-white/10 px-[1rem] py-[0.5rem] text-[0.75rem] font-semibold text-white transition hover:bg-white/20"
+                    className="inline-flex min-h-[40px] items-center gap-[0.375rem] rounded-full border border-white/30 bg-white/10 px-[1rem] py-[0.5rem] text-[0.75rem] font-semibold text-white transition hover:bg-white/20"
                   >
                     {copied ? (
                       <Check className="h-3.5 w-3.5 text-[#BFE1A4]" />
@@ -2963,7 +3615,7 @@ export function App() {
                     href={branch.mapsUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-[0.375rem] rounded-full bg-[#BFE1A4] px-[1rem] py-[0.5rem] text-[0.75rem] font-bold text-[#143623] transition hover:bg-[#D2EBC0]"
+                    className="inline-flex min-h-[40px] items-center gap-[0.375rem] rounded-full bg-[#BFE1A4] px-[1rem] py-[0.5rem] text-[0.75rem] font-bold text-[#143623] transition hover:bg-[#D2EBC0]"
                   >
                     <Navigation className="h-3.5 w-3.5" /> {t.visit.openMaps}
                   </a>
@@ -2990,6 +3642,15 @@ export function App() {
                     <li key={line}>{line}</li>
                   ))}
                 </ul>
+                <p
+                  className={`mt-[0.75rem] inline-flex items-center gap-[0.375rem] rounded-full px-[0.75rem] py-[0.25rem] text-[0.75rem] font-bold ${
+                    shopStatus.isOpen
+                      ? "bg-[#163826] text-[#C4FF00]"
+                      : "bg-amber-100 text-amber-900"
+                  }`}
+                >
+                  {statusText}
+                </p>
               </motion.div>
 
               <motion.div
@@ -3012,7 +3673,7 @@ export function App() {
                     href={WARUNGOMAH_INFO.whatsappUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-[0.5rem] rounded-full bg-[#163826] px-[1rem] py-[0.5rem] text-[0.75rem] font-semibold text-white transition hover:bg-[#235238]"
+                    className="inline-flex min-h-[40px] items-center gap-[0.5rem] rounded-full bg-[#163826] px-[1rem] py-[0.5rem] text-[0.75rem] font-semibold text-white transition hover:bg-[#235238]"
                   >
                     <WhatsAppIcon className="h-4 w-4 shrink-0 text-white" />
                     <span>{WARUNGOMAH_INFO.phoneDisplay}</span>
@@ -3021,7 +3682,7 @@ export function App() {
                     href={WARUNGOMAH_INFO.socials.instagramUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-[0.5rem] rounded-full bg-[#163826] px-[1rem] py-[0.5rem] text-[0.75rem] font-semibold text-white transition hover:bg-[#235238]"
+                    className="inline-flex min-h-[40px] items-center gap-[0.5rem] rounded-full bg-[#163826] px-[1rem] py-[0.5rem] text-[0.75rem] font-semibold text-white transition hover:bg-[#235238]"
                   >
                     <InstagramIcon className="h-4 w-4 shrink-0 text-white" />
                     <span>{WARUNGOMAH_INFO.socials.instagram}</span>
@@ -3030,7 +3691,7 @@ export function App() {
                     href={WARUNGOMAH_INFO.socials.tiktokUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-[0.5rem] rounded-full bg-[#163826] px-[1rem] py-[0.5rem] text-[0.75rem] font-semibold text-white transition hover:bg-[#235238]"
+                    className="inline-flex min-h-[40px] items-center gap-[0.5rem] rounded-full bg-[#163826] px-[1rem] py-[0.5rem] text-[0.75rem] font-semibold text-white transition hover:bg-[#235238]"
                   >
                     <TikTokIcon className="h-4 w-4 shrink-0 text-white" />
                     <span>{WARUNGOMAH_INFO.socials.tiktok}</span>
@@ -3039,7 +3700,7 @@ export function App() {
                     href={WARUNGOMAH_INFO.grabFoodUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-[0.5rem] rounded-full border border-[#163826]/25 bg-white px-[1rem] py-[0.5rem] text-[0.75rem] font-bold text-[#163826] transition hover:bg-[#F3F8EE]"
+                    className="inline-flex min-h-[40px] items-center gap-[0.5rem] rounded-full border border-[#163826]/25 bg-white px-[1rem] py-[0.5rem] text-[0.75rem] font-bold text-[#163826] transition hover:bg-[#F3F8EE]"
                   >
                     <ExternalLink className="h-3.5 w-3.5 shrink-0" />
                     <span>GrabFood</span>
@@ -3084,19 +3745,21 @@ export function App() {
         <button
           type="button"
           onClick={handleOpenCart}
-          className="fixed bottom-[1.25rem] right-[1.25rem] z-40 inline-flex items-center gap-[0.625rem] rounded-full border border-white/20 bg-[#163826] px-[1.25rem] py-[0.75rem] text-[0.875rem] font-bold text-white shadow-xl transition hover:scale-[1.03] hover:bg-[#235238]"
+          className="fixed bottom-[1rem] left-[1rem] right-[1rem] z-40 inline-flex min-h-[52px] items-center justify-between gap-[0.625rem] rounded-full border border-white/20 bg-[#163826] px-[1.25rem] py-[0.75rem] text-[0.875rem] font-bold text-white shadow-xl transition hover:bg-[#235238] sm:bottom-[1.25rem] sm:left-auto sm:right-[1.25rem] sm:justify-center sm:hover:scale-[1.03]"
         >
-          <ShoppingBag className="h-4 w-4 text-[#C4FF00]" />
-          <span>
-            {t.cart.floatingLabel} ({totalItems})
+          <span className="inline-flex items-center gap-[0.5rem]">
+            <ShoppingBag className="h-4 w-4 text-[#C4FF00]" />
+            <span>
+              {t.cart.floatingLabel} ({totalItems})
+            </span>
           </span>
-          <span className="rounded-full bg-[#C4FF00] px-[0.625rem] py-[0.125rem] text-[0.75rem] font-extrabold text-[#143623]">
-            {formatRupiah(totalAmount)}
+          <span className="rounded-full bg-[#C4FF00] px-[0.75rem] py-[0.2rem] text-[0.75rem] font-extrabold text-[#143623]">
+            {formatRupiah(verifiedOrder.subtotal)}
           </span>
         </button>
       )}
 
-      {/* DRAWER KERANJANG & PEMBAYARAN */}
+      {/* DRAWER KERANJANG, CHECKOUT & PEMBAYARAN */}
       <AnimatePresence>
         {cartOpen && (
           <motion.div
@@ -3127,9 +3790,9 @@ export function App() {
                   type="button"
                   onClick={() => setCartOpen(false)}
                   aria-label="Tutup"
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-[#1E352B]/15 text-[#1E352B] transition hover:bg-[#EBF0E6]"
+                  className="inline-flex h-10 w-10 items-center justify-center rounded-full border border-[#1E352B]/15 text-[#1E352B] transition hover:bg-[#EBF0E6]"
                 >
-                  <X className="h-4 w-4" />
+                  <X className="h-5 w-5" />
                 </button>
               </div>
 
@@ -3138,7 +3801,26 @@ export function App() {
                 data-lenis-prevent=""
                 className="flex-1 overflow-y-auto px-[1.25rem] py-[1rem]"
               >
-                {cart.length === 0 ? (
+                {/* Peringatan menu yang keburu habis dari keranjang lama */}
+                {soldOutInCartEntries.length > 0 && (
+                  <div className="mb-[1rem] rounded-2xl border border-stone-300 bg-stone-100 p-[0.875rem] text-[0.75rem] text-stone-700">
+                    <p className="font-bold">{t.cart.soldOutRemovedNote}</p>
+                    <p className="mt-[0.25rem]">
+                      {soldOutInCartEntries
+                        .map((e) => menuById.get(e.itemId)?.name ?? e.itemId)
+                        .join(", ")}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={removeSoldOutItems}
+                      className="mt-[0.5rem] inline-flex min-h-[36px] items-center rounded-lg bg-stone-700 px-[0.75rem] py-[0.25rem] text-[0.75rem] font-bold text-white"
+                    >
+                      {t.cart.removeSoldOutBtn}
+                    </button>
+                  </div>
+                )}
+
+                {verifiedOrder.items.length === 0 ? (
                   <div className="flex h-full flex-col items-center justify-center py-[3rem] text-center">
                     <span className="inline-flex h-14 w-14 items-center justify-center rounded-full bg-[#EBF0E6] text-[#285437]">
                       <ShoppingBag className="h-6 w-6" />
@@ -3152,16 +3834,29 @@ export function App() {
                         setCartOpen(false);
                         handleNavClick(e, "#menu");
                       }}
-                      className="mt-[1.25rem] inline-flex items-center gap-[0.375rem] rounded-xl bg-[#163826] px-[1.25rem] py-[0.625rem] text-[0.8125rem] font-bold text-white"
+                      className="mt-[1.25rem] inline-flex min-h-[48px] items-center gap-[0.375rem] rounded-xl bg-[#163826] px-[1.5rem] py-[0.75rem] text-[0.875rem] font-bold text-white"
                     >
                       {t.cart.browseBtn}
                     </a>
                   </div>
                 ) : checkoutStep === "cart" ? (
                   <div className="space-y-[1.25rem]">
-                    {/* Daftar Item */}
+                    {/* Banner Status Jam Operasional di dalam Drawer */}
+                    <div
+                      role="status"
+                      className={`flex items-center gap-[0.5rem] rounded-xl border px-[0.875rem] py-[0.625rem] text-[0.8125rem] font-bold ${
+                        shopStatus.isOpen
+                          ? "border-[#163826]/15 bg-[#EBF0E6] text-[#163826]"
+                          : "border-amber-300 bg-amber-50 text-amber-900"
+                      }`}
+                    >
+                      <Clock className="h-4 w-4 shrink-0" />
+                      <span>{statusText}</span>
+                    </div>
+
+                    {/* Daftar Item (harga selalu dihitung ulang dari MENU_ITEMS) */}
                     <div className="space-y-[0.625rem]">
-                      {cart.map((entry) => (
+                      {verifiedOrder.items.map((entry) => (
                         <div
                           key={entry.key}
                           className="flex items-center justify-between gap-[0.75rem] rounded-2xl border border-[#1E352B]/10 bg-white p-[0.875rem]"
@@ -3184,11 +3879,11 @@ export function App() {
                                 updateCartQty(entry.itemId, entry.variant, -1)
                               }
                               aria-label="Kurangi"
-                              className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[#1E352B]/20 hover:bg-[#EBF0E6]"
+                              className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[#1E352B]/20 hover:bg-[#EBF0E6]"
                             >
-                              <Minus className="h-3 w-3" />
+                              <Minus className="h-4 w-4" />
                             </button>
-                            <span className="min-w-[1.5rem] text-center text-[0.8125rem] font-bold tabular-nums">
+                            <span className="min-w-[1.5rem] text-center text-[0.875rem] font-bold tabular-nums">
                               {entry.qty}
                             </span>
                             <button
@@ -3198,9 +3893,9 @@ export function App() {
                               }
                               disabled={entry.qty >= MAX_QTY_PER_ITEM}
                               aria-label="Tambah"
-                              className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-[#1E352B]/20 hover:bg-[#EBF0E6] disabled:opacity-40"
+                              className="inline-flex h-9 w-9 items-center justify-center rounded-full border border-[#1E352B]/20 hover:bg-[#EBF0E6] disabled:opacity-40"
                             >
-                              <Plus className="h-3 w-3" />
+                              <Plus className="h-4 w-4" />
                             </button>
                             <button
                               type="button"
@@ -3208,16 +3903,16 @@ export function App() {
                                 removeFromCart(entry.itemId, entry.variant)
                               }
                               aria-label="Hapus"
-                              className="ml-[0.25rem] inline-flex h-7 w-7 items-center justify-center rounded-full text-red-700/80 hover:bg-red-50"
+                              className="ml-[0.125rem] inline-flex h-9 w-9 items-center justify-center rounded-full text-red-700/80 hover:bg-red-50"
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
+                              <Trash2 className="h-4 w-4" />
                             </button>
                           </div>
                         </div>
                       ))}
                     </div>
 
-                    {/* Tipe Pesanan */}
+                    {/* Pilihan Pesanan: Makan di tempat / Ambil sendiri */}
                     <div>
                       <p className="mb-[0.5rem] text-[0.75rem] font-bold uppercase tracking-wider text-[#285437]">
                         {t.cart.orderType}
@@ -3226,7 +3921,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => setOrderType("dine-in")}
-                          className={`rounded-xl border px-[0.75rem] py-[0.625rem] text-[0.8125rem] font-bold transition ${
+                          className={`min-h-[48px] rounded-xl border px-[0.75rem] py-[0.625rem] text-[0.875rem] font-bold transition ${
                             orderType === "dine-in"
                               ? "border-[#163826] bg-[#163826] text-white"
                               : "border-[#1E352B]/15 bg-white text-[#1E352B]"
@@ -3237,7 +3932,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => setOrderType("takeaway")}
-                          className={`rounded-xl border px-[0.75rem] py-[0.625rem] text-[0.8125rem] font-bold transition ${
+                          className={`min-h-[48px] rounded-xl border px-[0.75rem] py-[0.625rem] text-[0.875rem] font-bold transition ${
                             orderType === "takeaway"
                               ? "border-[#163826] bg-[#163826] text-white"
                               : "border-[#1E352B]/15 bg-white text-[#1E352B]"
@@ -3248,7 +3943,7 @@ export function App() {
                       </div>
                     </div>
 
-                    {/* Data Pemesan */}
+                    {/* Form Data Pemesan */}
                     <div className="space-y-[0.75rem]">
                       {/* Honeypot tersembunyi untuk bot otomatis */}
                       <div className="hidden" aria-hidden="true">
@@ -3264,7 +3959,7 @@ export function App() {
                       </div>
 
                       <div>
-                        <label className="mb-[0.25rem] block text-[0.75rem] font-semibold text-[#1E352B]">
+                        <label className="mb-[0.25rem] block text-[0.8125rem] font-semibold text-[#1E352B]">
                           {t.cart.nameLabel} *
                         </label>
                         <input
@@ -3278,32 +3973,17 @@ export function App() {
                             if (orderError) setOrderError("");
                           }}
                           placeholder={t.cart.namePlaceholder}
-                          className="w-full rounded-xl border border-[#1E352B]/20 bg-white px-[0.875rem] py-[0.625rem] text-[0.875rem] outline-none focus:border-[#163826]"
+                          className="min-h-[46px] w-full rounded-xl border border-[#1E352B]/20 bg-white px-[0.875rem] py-[0.625rem] text-[0.875rem] outline-none focus:border-[#163826]"
                         />
                       </div>
 
                       <div className="grid grid-cols-1 gap-[0.75rem] sm:grid-cols-2">
-                        {orderType === "dine-in" && (
-                          <div>
-                            <label className="mb-[0.25rem] block text-[0.75rem] font-semibold text-[#1E352B]">
-                              {t.cart.tableLabel}
-                            </label>
-                            <input
-                              type="text"
-                              maxLength={12}
-                              value={tableNo}
-                              onChange={(e) => setTableNo(e.target.value)}
-                              placeholder={t.cart.tablePlaceholder}
-                              className="w-full rounded-xl border border-[#1E352B]/20 bg-white px-[0.875rem] py-[0.625rem] text-[0.875rem] outline-none focus:border-[#163826]"
-                            />
-                          </div>
-                        )}
                         <div
                           className={
                             orderType === "takeaway" ? "sm:col-span-2" : ""
                           }
                         >
-                          <label className="mb-[0.25rem] block text-[0.75rem] font-semibold text-[#1E352B]">
+                          <label className="mb-[0.25rem] block text-[0.8125rem] font-semibold text-[#1E352B]">
                             {t.cart.phoneLabel} *
                           </label>
                           <input
@@ -3318,13 +3998,46 @@ export function App() {
                               if (orderError) setOrderError("");
                             }}
                             placeholder={t.cart.phonePlaceholder}
-                            className="w-full rounded-xl border border-[#1E352B]/20 bg-white px-[0.875rem] py-[0.625rem] text-[0.875rem] outline-none focus:border-[#163826]"
+                            className="min-h-[46px] w-full rounded-xl border border-[#1E352B]/20 bg-white px-[0.875rem] py-[0.625rem] text-[0.875rem] outline-none focus:border-[#163826]"
                           />
                         </div>
+
+                        {orderType === "dine-in" && (
+                          <div>
+                            <label className="mb-[0.25rem] block text-[0.8125rem] font-semibold text-[#1E352B]">
+                              {t.cart.tableLabel} (1–{totalMeja})
+                            </label>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              maxLength={6}
+                              value={tableNo}
+                              onBlur={() => setTableTouched(true)}
+                              onChange={(e) => {
+                                setTableNo(e.target.value);
+                                if (orderError) setOrderError("");
+                              }}
+                              placeholder={t.cart.tablePlaceholder}
+                              className={`min-h-[46px] w-full rounded-xl border bg-white px-[0.875rem] py-[0.625rem] text-[0.875rem] outline-none ${
+                                (tableNo.trim().length > 0 || tableTouched) &&
+                                validateTableNumber(tableNo, totalMeja) === null
+                                  ? "border-red-500"
+                                  : "border-[#1E352B]/20 focus:border-[#163826]"
+                              }`}
+                            />
+                            {(tableNo.trim().length > 0 || tableTouched) &&
+                              validateTableNumber(tableNo, totalMeja) ===
+                                null && (
+                                <p className="mt-[0.25rem] text-[0.75rem] font-bold text-red-700">
+                                  Nomor meja tidak valid
+                                </p>
+                              )}
+                          </div>
+                        )}
                       </div>
 
                       <div>
-                        <label className="mb-[0.25rem] block text-[0.75rem] font-semibold text-[#1E352B]">
+                        <label className="mb-[0.25rem] block text-[0.8125rem] font-semibold text-[#1E352B]">
                           {t.cart.notesLabel}
                         </label>
                         <textarea
@@ -3333,12 +4046,12 @@ export function App() {
                           value={orderNotes}
                           onChange={(e) => setOrderNotes(e.target.value)}
                           placeholder={t.cart.notesPlaceholder}
-                          className="w-full rounded-xl border border-[#1E352B]/20 bg-white px-[0.875rem] py-[0.5rem] text-[0.875rem] outline-none focus:border-[#163826]"
+                          className="w-full rounded-xl border border-[#1E352B]/20 bg-white px-[0.875rem] py-[0.625rem] text-[0.875rem] outline-none focus:border-[#163826]"
                         />
                       </div>
                     </div>
 
-                    {/* Metode Pembayaran */}
+                    {/* Pilihan Metode Pembayaran */}
                     <div>
                       <p className="mb-[0.5rem] text-[0.75rem] font-bold uppercase tracking-wider text-[#285437]">
                         {t.cart.paymentMethodLabel}
@@ -3347,7 +4060,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => setPaymentMethod("qris")}
-                          className={`flex flex-col items-center gap-[0.375rem] rounded-xl border p-[0.625rem] text-[0.75rem] font-bold transition ${
+                          className={`flex min-h-[60px] flex-col items-center justify-center gap-[0.25rem] rounded-xl border p-[0.625rem] text-[0.8125rem] font-bold transition ${
                             paymentMethod === "qris"
                               ? "border-[#163826] bg-[#163826] text-white"
                               : "border-[#1E352B]/15 bg-white text-[#1E352B] hover:bg-[#EBF0E6]"
@@ -3359,7 +4072,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => setPaymentMethod("dana")}
-                          className={`flex flex-col items-center gap-[0.375rem] rounded-xl border p-[0.625rem] text-[0.75rem] font-bold transition ${
+                          className={`flex min-h-[60px] flex-col items-center justify-center gap-[0.25rem] rounded-xl border p-[0.625rem] text-[0.8125rem] font-bold transition ${
                             paymentMethod === "dana"
                               ? "border-[#163826] bg-[#163826] text-white"
                               : "border-[#1E352B]/15 bg-white text-[#1E352B] hover:bg-[#EBF0E6]"
@@ -3371,7 +4084,7 @@ export function App() {
                         <button
                           type="button"
                           onClick={() => setPaymentMethod("seabank")}
-                          className={`flex flex-col items-center gap-[0.375rem] rounded-xl border p-[0.625rem] text-[0.75rem] font-bold transition ${
+                          className={`flex min-h-[60px] flex-col items-center justify-center gap-[0.25rem] rounded-xl border p-[0.625rem] text-[0.8125rem] font-bold transition ${
                             paymentMethod === "seabank"
                               ? "border-[#163826] bg-[#163826] text-white"
                               : "border-[#1E352B]/15 bg-white text-[#1E352B] hover:bg-[#EBF0E6]"
@@ -3384,7 +4097,7 @@ export function App() {
                     </div>
 
                     {/* Checkbox Konfirmasi Anti-Order Palsu */}
-                    <label className="flex cursor-pointer items-start gap-[0.625rem] rounded-xl border border-[#1E352B]/15 bg-white p-[0.75rem] text-[0.75rem] leading-snug text-[#1E352B]">
+                    <label className="flex cursor-pointer items-start gap-[0.625rem] rounded-xl border border-[#1E352B]/15 bg-white p-[0.875rem] text-[0.8125rem] leading-snug text-[#1E352B]">
                       <input
                         type="checkbox"
                         checked={orderConfirmed}
@@ -3392,43 +4105,116 @@ export function App() {
                           setOrderConfirmed(e.target.checked);
                           if (orderError) setOrderError("");
                         }}
-                        className="mt-[0.125rem] h-4 w-4 shrink-0 accent-[#163826]"
+                        className="mt-[0.125rem] h-5 w-5 shrink-0 accent-[#163826]"
                       />
                       <span>{t.cart.confirmCheckLabel}</span>
                     </label>
 
-                    {/* Catatan Privasi */}
+                    {/* Catatan Privasi & Anti-Manipulasi Harga */}
                     <p className="flex items-start gap-[0.5rem] rounded-xl bg-[#EBF0E6] px-[0.75rem] py-[0.625rem] text-[0.6875rem] leading-relaxed text-[#284738]">
                       <ShieldCheck className="mt-[0.0625rem] h-3.5 w-3.5 shrink-0 text-[#285437]" />
                       <span>{t.cart.privacyNote}</span>
                     </p>
-
-                    {orderError && (
-                      <p className="rounded-xl bg-red-50 px-[0.875rem] py-[0.5rem] text-[0.75rem] font-semibold text-red-700">
-                        {orderError}
-                      </p>
-                    )}
                   </div>
                 ) : (
-                  /* STEP 2: DETAIL PEMBAYARAN & KONFIRMASI WA */
+                  /* STEP 2: ORDER ID, KODE UNIK, TIMER 15 MENIT, DETAIL PEMBAYARAN & KIRIM BUKTI */
                   <div className="space-y-[1rem]">
+                    {/* Kartu Order ID + Total + Kode Unik + Timer */}
                     <div className="rounded-2xl border border-[#163826]/15 bg-[#163826] p-[1rem] text-white">
-                      <div className="flex items-center justify-between text-[0.75rem] text-[#BFE1A4]">
+                      <div className="flex items-center justify-between gap-[0.5rem] text-[0.75rem] text-[#BFE1A4]">
                         <span>{t.cart.orderIdLabel}</span>
-                        <span className="font-mono font-bold text-white">
+                        <span className="font-mono text-[0.875rem] font-bold text-white">
                           {orderCode}
                         </span>
                       </div>
-                      <p className="mt-[0.5rem] text-[0.6875rem] uppercase tracking-wider text-white/75">
+
+                      {/* Timer 15 Menit */}
+                      <div
+                        className={`mt-[0.75rem] flex items-center justify-between rounded-xl px-[0.75rem] py-[0.5rem] text-[0.75rem] font-bold ${
+                          isPaymentExpired
+                            ? "bg-red-600 text-white"
+                            : "bg-white/10 text-[#C4FF00]"
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-[0.375rem]">
+                          <Clock className="h-3.5 w-3.5 shrink-0" />
+                          <span>{t.cart.timerLabel}</span>
+                        </span>
+                        <span className="font-mono text-[1rem] tabular-nums">
+                          {formatTimer(remainingSeconds)}
+                        </span>
+                      </div>
+
+                      <div className="mt-[0.875rem] space-y-[0.25rem] border-t border-white/15 pt-[0.75rem] text-[0.75rem] text-white/85">
+                        <div className="flex justify-between">
+                          <span>{t.cart.subtotalLabel}</span>
+                          <span className="tabular-nums">
+                            {formatRupiah(verifiedOrder.subtotal)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-[#BFE1A4]">
+                          <span>{t.cart.uniqueCodeLabel}</span>
+                          <span className="font-mono font-bold tabular-nums">
+                            +{formatRupiah(verifiedOrder.uniqueCode)}
+                          </span>
+                        </div>
+                      </div>
+
+                      <p className="mt-[0.625rem] text-[0.6875rem] uppercase tracking-wider text-white/75">
                         {t.cart.totalLabel}
                       </p>
-                      <p className="font-serif text-[2rem] font-bold leading-tight text-[#C4FF00]">
-                        {formatRupiah(totalAmount)}
+                      <p className="font-serif text-[2.125rem] font-bold leading-tight tabular-nums text-[#C4FF00]">
+                        {formatRupiah(verifiedOrder.grandTotal)}
                       </p>
-                      <p className="mt-[0.25rem] text-[0.75rem] text-white/85">
-                        {t.cart.statusPending} ·{" "}
-                        <strong>{paymentMethodLabel(paymentMethod)}</strong>
+                      <p className="mt-[0.25rem] text-[0.8125rem] font-bold text-white">
+                        {t.cart.payExactNote}
                       </p>
+                    </div>
+
+                    {/* Pesan ketika timer pembayaran habis */}
+                    {isPaymentExpired && (
+                      <div
+                        role="alert"
+                        className="rounded-2xl border border-red-300 bg-red-50 p-[1rem] text-center text-[0.875rem] font-bold text-red-800"
+                      >
+                        <p>{t.cart.expiredMsg}</p>
+                        <button
+                          type="button"
+                          onClick={handleReorderReset}
+                          className="mt-[0.75rem] inline-flex min-h-[44px] items-center justify-center rounded-xl bg-red-700 px-[1.25rem] py-[0.5rem] text-[0.8125rem] font-bold text-white hover:bg-red-800"
+                        >
+                          {t.cart.reorderBtn}
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Ganti metode bayar langsung dari halaman pembayaran */}
+                    <div className="grid grid-cols-3 gap-[0.5rem]">
+                      {(["qris", "dana", "seabank"] as PaymentMethod[]).map(
+                        (method) => (
+                          <button
+                            key={method}
+                            type="button"
+                            onClick={() => setPaymentMethod(method)}
+                            className={`flex min-h-[44px] items-center justify-center gap-[0.375rem] rounded-xl border text-[0.75rem] font-bold transition ${
+                              paymentMethod === method
+                                ? "border-[#163826] bg-[#163826] text-white"
+                                : "border-[#1E352B]/15 bg-white text-[#1E352B] hover:bg-[#EBF0E6]"
+                            }`}
+                          >
+                            {method === "qris" && (
+                              <QrCode className="h-3.5 w-3.5" />
+                            )}
+                            {method === "dana" && (
+                              <Wallet className="h-3.5 w-3.5" />
+                            )}
+                            {method === "seabank" && (
+                              <CreditCard className="h-3.5 w-3.5" />
+                            )}
+                            <span>{paymentMethodLabel(method)}</span>
+                          </button>
+                        ),
+                      )}
                     </div>
 
                     {/* Panel Instruksi Sesuai Metode */}
@@ -3436,14 +4222,19 @@ export function App() {
                       <div className="space-y-[0.75rem] rounded-2xl border border-[#1E352B]/10 bg-white p-[1rem]">
                         <div className="flex items-center justify-between">
                           <span className="text-[0.8125rem] font-bold text-[#143623]">
-                            QRIS · {PAYMENT_CONFIG.qrisMerchantName}
+                            QRIS · {SHOP_CONFIG.payment.qrisMerchantName}
                           </span>
-                          <QrCode className="h-4 w-4 text-[#285437]" />
+                          <span className="font-mono text-[0.8125rem] font-extrabold text-[#163826]">
+                            {formatRupiah(verifiedOrder.grandTotal)}
+                          </span>
                         </div>
                         <QrisImage
                           missingTitle={t.cart.qrisMissingTitle}
                           missingBody={t.cart.qrisMissingBody}
                         />
+                        <p className="text-center text-[0.8125rem] font-bold text-[#163826]">
+                          {t.cart.payExactNote}
+                        </p>
                         <p className="text-[0.75rem] leading-relaxed text-[#54655C]">
                           {t.cart.qrisGuide}
                         </p>
@@ -3453,44 +4244,53 @@ export function App() {
                     {paymentMethod === "dana" && (
                       <div className="space-y-[0.75rem] rounded-2xl border border-[#1E352B]/10 bg-white p-[1rem]">
                         <div className="flex items-center gap-[0.5rem]">
-                          <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#118EEA]/15 text-[#118EEA]">
+                          <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#118EEA]/15 text-[#118EEA]">
                             <Wallet className="h-4 w-4" />
                           </span>
                           <div>
                             <p className="text-[0.875rem] font-bold text-[#143623]">
                               Transfer DANA
                             </p>
-                            <p className="text-[0.6875rem] text-[#5A6C62]">
+                            <p className="text-[0.75rem] text-[#5A6C62]">
                               {t.cart.accountHolder}:{" "}
-                              {PAYMENT_CONFIG.dana.holderName}
+                              <strong className="text-[#143623]">
+                                {SHOP_CONFIG.payment.dana.holderName}
+                              </strong>
                             </p>
                           </div>
                         </div>
 
-                        {isConfiguredValue(PAYMENT_CONFIG.dana.number) ? (
-                          <div className="flex items-center justify-between gap-[0.75rem] rounded-xl bg-[#F4F8F1] px-[0.875rem] py-[0.75rem]">
-                            <span className="font-mono text-[1rem] font-bold text-[#143623]">
-                              {PAYMENT_CONFIG.dana.number}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleCopyPaymentNumber(
-                                  "dana",
-                                  PAYMENT_CONFIG.dana.number,
-                                )
-                              }
-                              className="inline-flex items-center gap-[0.375rem] rounded-lg bg-[#163826] px-[0.75rem] py-[0.375rem] text-[0.75rem] font-bold text-white"
-                            >
-                              {copiedPayKey === "dana" ? (
-                                <Check className="h-3.5 w-3.5 text-[#C4FF00]" />
-                              ) : (
-                                <Copy className="h-3.5 w-3.5" />
-                              )}
-                              {copiedPayKey === "dana"
-                                ? t.cart.copied
-                                : t.cart.copyNumber}
-                            </button>
+                        {isConfiguredValue(SHOP_CONFIG.payment.dana.number) ? (
+                          <div className="space-y-[0.5rem]">
+                            <div className="flex flex-wrap items-center justify-between gap-[0.75rem] rounded-xl bg-[#F4F8F1] px-[0.875rem] py-[0.75rem]">
+                              <span className="font-mono text-[1rem] font-bold text-[#143623]">
+                                {SHOP_CONFIG.payment.dana.number}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleCopyPaymentNumber(
+                                    "dana",
+                                    SHOP_CONFIG.payment.dana.number,
+                                  )
+                                }
+                                className="inline-flex min-h-[44px] items-center gap-[0.375rem] rounded-lg bg-[#163826] px-[1rem] py-[0.5rem] text-[0.75rem] font-bold text-white"
+                              >
+                                {copiedPayKey === "dana" ? (
+                                  <Check className="h-4 w-4 text-[#C4FF00]" />
+                                ) : (
+                                  <Copy className="h-4 w-4" />
+                                )}
+                                {copiedPayKey === "dana"
+                                  ? t.cart.copied
+                                  : t.cart.copyNumber}
+                              </button>
+                            </div>
+                            <p className="text-[0.75rem] font-bold text-[#163826]">
+                              {t.cart.totalLabel}:{" "}
+                              {formatRupiah(verifiedOrder.grandTotal)} ·{" "}
+                              {t.cart.payExactNote}
+                            </p>
                           </div>
                         ) : (
                           <p className="rounded-xl border border-dashed border-[#163826]/25 bg-[#F6F9F2] p-[0.75rem] text-[0.75rem] text-[#54655C]">
@@ -3503,46 +4303,55 @@ export function App() {
                     {paymentMethod === "seabank" && (
                       <div className="space-y-[0.75rem] rounded-2xl border border-[#1E352B]/10 bg-white p-[1rem]">
                         <div className="flex items-center gap-[0.5rem]">
-                          <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#F97316]/15 text-[#EA580C]">
+                          <span className="inline-flex h-9 w-9 items-center justify-center rounded-lg bg-[#F97316]/15 text-[#EA580C]">
                             <CreditCard className="h-4 w-4" />
                           </span>
                           <div>
                             <p className="text-[0.875rem] font-bold text-[#143623]">
                               Transfer SeaBank
                             </p>
-                            <p className="text-[0.6875rem] text-[#5A6C62]">
+                            <p className="text-[0.75rem] text-[#5A6C62]">
                               {t.cart.accountHolder}:{" "}
-                              {PAYMENT_CONFIG.seabank.holderName}
+                              <strong className="text-[#143623]">
+                                {SHOP_CONFIG.payment.seabank.holderName}
+                              </strong>
                             </p>
                           </div>
                         </div>
 
                         {isConfiguredValue(
-                          PAYMENT_CONFIG.seabank.accountNumber,
+                          SHOP_CONFIG.payment.seabank.accountNumber,
                         ) ? (
-                          <div className="flex items-center justify-between gap-[0.75rem] rounded-xl bg-[#F4F8F1] px-[0.875rem] py-[0.75rem]">
-                            <span className="font-mono text-[1rem] font-bold text-[#143623]">
-                              {PAYMENT_CONFIG.seabank.accountNumber}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                handleCopyPaymentNumber(
-                                  "seabank",
-                                  PAYMENT_CONFIG.seabank.accountNumber,
-                                )
-                              }
-                              className="inline-flex items-center gap-[0.375rem] rounded-lg bg-[#163826] px-[0.75rem] py-[0.375rem] text-[0.75rem] font-bold text-white"
-                            >
-                              {copiedPayKey === "seabank" ? (
-                                <Check className="h-3.5 w-3.5 text-[#C4FF00]" />
-                              ) : (
-                                <Copy className="h-3.5 w-3.5" />
-                              )}
-                              {copiedPayKey === "seabank"
-                                ? t.cart.copied
-                                : t.cart.copyNumber}
-                            </button>
+                          <div className="space-y-[0.5rem]">
+                            <div className="flex flex-wrap items-center justify-between gap-[0.75rem] rounded-xl bg-[#F4F8F1] px-[0.875rem] py-[0.75rem]">
+                              <span className="font-mono text-[1rem] font-bold text-[#143623]">
+                                {SHOP_CONFIG.payment.seabank.accountNumber}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleCopyPaymentNumber(
+                                    "seabank",
+                                    SHOP_CONFIG.payment.seabank.accountNumber,
+                                  )
+                                }
+                                className="inline-flex min-h-[44px] items-center gap-[0.375rem] rounded-lg bg-[#163826] px-[1rem] py-[0.5rem] text-[0.75rem] font-bold text-white"
+                              >
+                                {copiedPayKey === "seabank" ? (
+                                  <Check className="h-4 w-4 text-[#C4FF00]" />
+                                ) : (
+                                  <Copy className="h-4 w-4" />
+                                )}
+                                {copiedPayKey === "seabank"
+                                  ? t.cart.copied
+                                  : t.cart.copyNumber}
+                              </button>
+                            </div>
+                            <p className="text-[0.75rem] font-bold text-[#163826]">
+                              {t.cart.totalLabel}:{" "}
+                              {formatRupiah(verifiedOrder.grandTotal)} ·{" "}
+                              {t.cart.payExactNote}
+                            </p>
                           </div>
                         ) : (
                           <p className="rounded-xl border border-dashed border-[#163826]/25 bg-[#F6F9F2] p-[0.75rem] text-[0.75rem] text-[#54655C]">
@@ -3552,37 +4361,47 @@ export function App() {
                       </div>
                     )}
 
-                    {/* Ringkasan Singkat */}
+                    {/* Pengingat lampirkan bukti di WhatsApp */}
+                    <div className="rounded-xl border border-[#163826]/20 bg-[#EBF0E6] px-[0.875rem] py-[0.75rem] text-[0.8125rem] font-bold text-[#163826]">
+                      {t.cart.waReminder}
+                    </div>
+
+                    {/* Ringkasan Pesanan */}
                     <div className="rounded-2xl border border-[#1E352B]/10 bg-white p-[1rem] text-[0.75rem]">
                       <p className="font-bold text-[#143623]">
                         {sanitizeText(customerName, 50)} ·{" "}
                         {orderType === "dine-in"
-                          ? `${t.cart.dineIn}${sanitizeText(tableNo, 12) ? ` (Meja ${sanitizeText(tableNo, 12)})` : ""}`
+                          ? `${t.cart.dineIn}${sanitizeText(tableNo, 12) ? `, Meja ${sanitizeText(tableNo, 12)}` : ""}`
                           : t.cart.takeaway}
                       </p>
                       {normalizedDisplayPhone && (
                         <p className="mt-[0.125rem] font-mono text-[0.6875rem] text-[#5A6C62]">
-                          WA: +{normalizedDisplayPhone}
+                          WA: {formatWaLocalDisplay(normalizedDisplayPhone)}
                         </p>
                       )}
                       <ul className="mt-[0.5rem] space-y-[0.25rem] text-[#54655C]">
-                        {cart.map((entry) => (
+                        {verifiedOrder.items.map((entry) => (
                           <li
                             key={entry.key}
                             className="flex justify-between gap-[0.5rem]"
                           >
                             <span>
-                              {entry.name}
+                              {entry.name} x{entry.qty}
                               {entry.variant === "Serve"
                                 ? ""
-                                : ` (${variantLabel(entry.variant, lang)})`}{" "}
-                              ×{entry.qty}
+                                : ` (${variantLabel(entry.variant, lang)})`}
                             </span>
                             <span className="font-semibold tabular-nums text-[#143623]">
                               {formatRupiah(entry.unitPrice * entry.qty)}
                             </span>
                           </li>
                         ))}
+                        <li className="flex justify-between gap-[0.5rem] border-t border-[#1E352B]/10 pt-[0.25rem] font-bold text-[#163826]">
+                          <span>{t.cart.uniqueCodeLabel}</span>
+                          <span className="tabular-nums">
+                            +{formatRupiah(verifiedOrder.uniqueCode)}
+                          </span>
+                        </li>
                       </ul>
                     </div>
 
@@ -3594,63 +4413,100 @@ export function App() {
               </div>
 
               {/* Footer Drawer */}
-              {cart.length > 0 && (
+              {verifiedOrder.items.length > 0 && (
                 <div className="shrink-0 border-t border-[#1E352B]/10 bg-white p-[1.25rem]">
                   {checkoutStep === "cart" ? (
                     <>
+                      {orderError && (
+                        <p
+                          role="alert"
+                          className="mb-[0.75rem] rounded-xl bg-red-50 px-[0.875rem] py-[0.5rem] text-[0.75rem] font-semibold text-red-700"
+                        >
+                          {orderError}
+                        </p>
+                      )}
                       <div className="mb-[0.75rem] flex items-center justify-between">
                         <span className="text-[0.8125rem] font-semibold text-[#54655C]">
                           {t.cart.totalLabel} ({totalItems})
                         </span>
-                        <span className="font-serif text-[1.5rem] font-bold text-[#143623]">
-                          {formatRupiah(totalAmount)}
+                        <span className="font-serif text-[1.5rem] font-bold tabular-nums text-[#143623]">
+                          {formatRupiah(verifiedOrder.subtotal)}
                         </span>
                       </div>
                       <button
                         type="button"
+                        disabled={isCheckoutButtonDisabled || submittingOrder}
                         onClick={handleProceedPayment}
-                        className="inline-flex w-full items-center justify-center gap-[0.5rem] rounded-xl bg-[#163826] px-[1.25rem] py-[0.875rem] text-[0.875rem] font-extrabold text-white transition hover:bg-[#235238]"
+                        className="inline-flex min-h-[52px] w-full items-center justify-center gap-[0.5rem] rounded-xl bg-[#163826] px-[1.25rem] py-[0.875rem] text-[0.9375rem] font-extrabold text-white transition hover:bg-[#235238] disabled:cursor-not-allowed disabled:bg-stone-300 disabled:text-stone-600"
                       >
-                        <span>{t.cart.continueBtn}</span>
-                        <ArrowRight className="h-4 w-4" />
+                        <span>
+                          {shopStatus.isOpen
+                            ? submittingOrder
+                              ? "Menyimpan..."
+                              : t.cart.continueBtn
+                            : t.cart.closedCheckoutBtn.replace(
+                                "{time}",
+                                shopStatus.openLabel,
+                              )}
+                        </span>
+                        {shopStatus.isOpen && (
+                          <ArrowRight className="h-4 w-4" />
+                        )}
                       </button>
                     </>
                   ) : (
                     <div className="space-y-[0.5rem]">
-                      <a
-                        href={buildWhatsAppOrderUrl()}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={handleConfirmWaClick}
-                        aria-disabled={waCooldown > 0}
-                        className={`inline-flex w-full items-center justify-center gap-[0.5rem] rounded-xl px-[1.25rem] py-[0.875rem] text-[0.875rem] font-extrabold text-white transition ${
-                          waCooldown > 0
-                            ? "cursor-not-allowed bg-[#163826]/60"
-                            : "bg-[#163826] hover:bg-[#235238]"
-                        }`}
-                      >
-                        <WhatsAppIcon className="h-4 w-4 shrink-0" />
-                        <span>
-                          {waCooldown > 0
-                            ? t.cart.cooldownBtn.replace(
-                                "{s}",
-                                String(waCooldown),
-                              )
-                            : t.cart.confirmWaBtn}
-                        </span>
-                      </a>
+                      {isPaymentExpired ? (
+                        <button
+                          type="button"
+                          disabled
+                          className="inline-flex min-h-[52px] w-full cursor-not-allowed items-center justify-center gap-[0.5rem] rounded-xl bg-stone-300 px-[1.25rem] py-[0.875rem] text-[0.875rem] font-extrabold text-stone-600"
+                        >
+                          <WhatsAppIcon className="h-4 w-4 shrink-0" />
+                          <span>{t.cart.confirmWaBtn}</span>
+                        </button>
+                      ) : (
+                        <a
+                          href={buildWhatsAppOrderUrl()}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={handleConfirmWaClick}
+                          aria-disabled={waCooldown > 0}
+                          className={`inline-flex min-h-[52px] w-full items-center justify-center gap-[0.5rem] rounded-xl px-[1.25rem] py-[0.875rem] text-[0.875rem] font-extrabold text-white transition ${
+                            waCooldown > 0
+                              ? "cursor-not-allowed bg-[#163826]/60"
+                              : "bg-[#163826] hover:bg-[#235238]"
+                          }`}
+                        >
+                          <WhatsAppIcon className="h-4 w-4 shrink-0" />
+                          <span>
+                            {waCooldown > 0
+                              ? t.cart.cooldownBtn.replace(
+                                  "{s}",
+                                  String(waCooldown),
+                                )
+                              : t.cart.confirmWaBtn}
+                          </span>
+                        </a>
+                      )}
                       <div className="grid grid-cols-2 gap-[0.5rem]">
                         <button
                           type="button"
-                          onClick={() => setCheckoutStep("cart")}
-                          className="rounded-xl border border-[#1E352B]/20 px-[0.75rem] py-[0.625rem] text-[0.75rem] font-bold text-[#1E352B] hover:bg-[#EBF0E6]"
+                          onClick={() =>
+                            isPaymentExpired
+                              ? handleReorderReset()
+                              : setCheckoutStep("cart")
+                          }
+                          className="min-h-[44px] rounded-xl border border-[#1E352B]/20 px-[0.75rem] py-[0.625rem] text-[0.75rem] font-bold text-[#1E352B] hover:bg-[#EBF0E6]"
                         >
-                          {t.cart.backEditBtn}
+                          {isPaymentExpired
+                            ? t.cart.reorderBtn
+                            : t.cart.backEditBtn}
                         </button>
                         <button
                           type="button"
                           onClick={handleFinishOrder}
-                          className="rounded-xl border border-[#1E352B]/20 px-[0.75rem] py-[0.625rem] text-[0.75rem] font-bold text-[#1E352B] hover:bg-[#EBF0E6]"
+                          className="min-h-[44px] rounded-xl border border-[#1E352B]/20 px-[0.75rem] py-[0.625rem] text-[0.75rem] font-bold text-[#1E352B] hover:bg-[#EBF0E6]"
                         >
                           {t.cart.doneClearBtn}
                         </button>
@@ -3663,8 +4519,58 @@ export function App() {
           </motion.div>
         )}
       </AnimatePresence>
+      {/* POPUP TERIMA KASIH */}
+      <AnimatePresence>
+        {paidPopupOrder && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="fixed inset-0 z-[80] flex items-center justify-center bg-[#0F2418]/70 p-[1rem] backdrop-blur-sm"
+            onClick={() => setPaidPopupOrder(null)}
+          >
+            <motion.div
+              initial={{ scale: 0.92, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.92, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm rounded-3xl bg-white p-[1.5rem] text-center shadow-2xl"
+            >
+              <span className="mx-auto inline-flex h-14 w-14 items-center justify-center rounded-full bg-[#EBF0E6] text-[#163826]">
+                <CheckCircle2 className="h-8 w-8" />
+              </span>
+              <h3 className="mt-[0.875rem] font-serif text-[1.375rem] font-bold text-[#143623]">
+                Terima kasih, pesanan sedang kami cek!
+              </h3>
+              <p className="mt-[0.5rem] text-[0.875rem] text-[#54655C]">
+                Order ID{" "}
+                <strong className="font-mono text-[#163826]">
+                  {paidPopupOrder.order_code}
+                </strong>{" "}
+                telah tercatat. Pesanan segera diproses setelah pembayaran
+                diverifikasi kasir.
+              </p>
+              <button
+                type="button"
+                onClick={() => setPaidPopupOrder(null)}
+                className="mt-[1.25rem] inline-flex min-h-[46px] w-full items-center justify-center rounded-xl bg-[#163826] px-[1.25rem] py-[0.75rem] text-[0.875rem] font-bold text-white hover:bg-[#235238]"
+              >
+                Tutup
+              </button>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
 
-export default App;
+export default function App() {
+  if (
+    typeof window !== "undefined" &&
+    window.location.pathname.startsWith("/admin")
+  ) {
+    return <AdminPage />;
+  }
+  return <CustomerApp />;
+}
